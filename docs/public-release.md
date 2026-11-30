@@ -1,6 +1,6 @@
 # company.hiwd.com 正式公开发布
 
-本文件替代试运行文档中的两小时运行限制，只适用于经 PO 批准的正式发布。现有 `deploy-public-alpha.yml` 和 `fly.toml` 原样保留，运行中的首次试验仍按 2026-11-30 16:36:05 北京时间自动关停。先完成该次关停验收，不安排第二次限时试运行。
+本文件替代试运行文档中的两小时运行限制，只适用于经 PO 批准的正式发布。现有 `deploy-public-alpha.yml` 和 `fly.toml` 原样保留，首次试验已于 2026-11-30 16:36:05 北京时间开始自动关停、16:36:17 成功完成，公网清理与不可唤醒核验通过。不安排第二次限时试运行。[最终关停实证](https://github.com/hiwdx/company/issues/13#issuecomment-7273213489)
 
 [PM 有条件通过](https://github.com/hiwdx/company/issues/13#issuecomment-7272760809) · [试运行阶段报告](https://github.com/hiwdx/company/issues/13#issuecomment-7272718747) · [PO 运行模式决定](https://github.com/hiwdx/company/issues/13#issuecomment-7272734062)
 
@@ -12,14 +12,14 @@
 
 ## Fly 实际 DNS 记录
 
-2026-11-30 已在 Company app 添加单一 hostname，Fly 返回 `Awaiting configuration`，尚未签发证书。下表 Target 来自实际 `flyctl certs add company.hiwd.com --app hiwd-company-alpha --json` 输出，TTL 300 秒为本项目建议值。只由 PO 在权威 DNS 添加，全部 DNS only。
+2026-11-30 已在 Company app 添加单一 hostname；PO 配置挑战记录后，16:33 Fly 确认 `Issued`、Let’s Encrypt rsa/ecdsa、verified and active。试运行入口清理后证书仍保留。下表 Target 来自实际 `flyctl certs add company.hiwd.com --app hiwd-company-alpha --json` 输出，TTL 300 秒为本项目建议值。只由 PO 在权威 DNS 添加，全部 DNS only。
 
 | Type | Name | Target | TTL |
 | --- | --- | --- | --- |
 | CNAME | _acme-challenge.company | company.hiwd.com.9myzpwg.flydns.net. | 300 |
 | CNAME | company | 9myzpwg.hiwd-company-alpha.fly.dev. | 300 |
 
-先添加 `_acme-challenge.company` 以 DNS-01 预签 HTTPS。2026-11-30 16:27 的实际 DNS 查询显示 `company.hiwd.com CNAME hiwdx.github.io.`，TTL 约 300 秒；挑战 CNAME 尚无回答。因此正式发布获批、入口与发布准备就绪时，应**修改已有 company CNAME** 的 Target 为表中 Fly 目标，不能再添加第二条同名 CNAME。当前不提供即将释放的试运行 A/AAAA 地址作为正式记录。切流前复核权威 DNS，不能叠加冲突记录。不要修改主站、NS 或其他子域。
+先添加 `_acme-challenge.company` 以 DNS-01 预签 HTTPS。2026-11-30 16:27 的实际 DNS 查询显示 `company.hiwd.com CNAME hiwdx.github.io.`，TTL 约 300 秒；挑战 CNAME 尚无回答。因此正式发布获批、入口与发布准备就绪时，应**修改已有 company CNAME** 的 Target 为表中 Fly 目标，不能再添加第二条同名 CNAME。当前不提供即将释放的试运行 A/AAAA 地址作为正式记录。切流前复核权威 DNS，不能叠加冲突记录。不要修改主站、NS 或其他子域。16:36 已核验 PO 将业务 CNAME 改为上述 Fly 目标；试运行公网 IP 随后按计划清理，正式发布前暂不能访问是预期状态。
 
 Fly 也返回可替代的所有权记录 `TXT _fly-ownership.company = app-9myzpwg`，当前选用 DNS-01，不需要额外添加 TXT。如后续 Fly 验证说明发生变化，重新读取 `certs setup`，不臆造或同时添加所有备选方案。挑战 CNAME 应保留供续期使用。[Fly 自定义域名及证书文档](https://docs.fly.io/networking/custom-domain)
 
