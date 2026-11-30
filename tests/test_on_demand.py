@@ -367,6 +367,17 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertEqual(published_path.read_bytes(), previous_bytes)
 
             artifact_path.write_bytes(blob_a)
+            real_reader = Reader
+            def fail_after_staged_write(catalogue, store, research=None):
+                real_reader(catalogue, store, research)
+                raise RuntimeError('injected_release_validation_failure')
+            with self.assertRaisesRegex(RuntimeError, 'injected_release_validation_failure'):
+                with patch('hiwd_company.public_web.Reader', side_effect=fail_after_staged_write):
+                    with patch.dict(os.environ, env):
+                        create_app()
+            self.assertEqual(published_path.read_bytes(), previous_bytes)
+            self.assertFalse((root / 'published.sqlite.building').exists())
+
             with patch.dict(os.environ, env):
                 app_a_again = create_app()
                 reader_a_again = app_a_again.reader
