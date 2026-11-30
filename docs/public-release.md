@@ -19,7 +19,7 @@
 | CNAME | _acme-challenge.company | company.hiwd.com.9myzpwg.flydns.net. | 300 |
 | CNAME | company | 9myzpwg.hiwd-company-alpha.fly.dev. | 300 |
 
-先添加 `_acme-challenge.company` 以 DNS-01 预签 HTTPS；正式发布获批、入口与发布准备就绪时再添加 `company` 业务记录。当前不提供即将释放的试运行 A/AAAA 地址作为正式记录。同名已有 A/AAAA/CNAME 必须先核对，不能叠加冲突记录。不要修改主站、NS 或其他子域。
+先添加 `_acme-challenge.company` 以 DNS-01 预签 HTTPS。2026-11-30 16:27 的实际 DNS 查询显示 `company.hiwd.com CNAME hiwdx.github.io.`，TTL 约 300 秒；挑战 CNAME 尚无回答。因此正式发布获批、入口与发布准备就绪时，应**修改已有 company CNAME** 的 Target 为表中 Fly 目标，不能再添加第二条同名 CNAME。当前不提供即将释放的试运行 A/AAAA 地址作为正式记录。切流前复核权威 DNS，不能叠加冲突记录。不要修改主站、NS 或其他子域。
 
 Fly 也返回可替代的所有权记录 `TXT _fly-ownership.company = app-9myzpwg`，当前选用 DNS-01，不需要额外添加 TXT。如后续 Fly 验证说明发生变化，重新读取 `certs setup`，不臆造或同时添加所有备选方案。挑战 CNAME 应保留供续期使用。[Fly 自定义域名及证书文档](https://docs.fly.io/networking/custom-domain)
 
