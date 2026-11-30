@@ -99,8 +99,9 @@ jobs:
         run: |
           set -euo pipefail
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
           python deployment/check_release_resources.py /tmp/company-machines.json --published
-          curl --fail --silent --show-error --max-time 30 https://company.hiwd.com/healthz
+          python deployment/verify_public_release.py /tmp/company-ips.json --timeout 300 --interval 10
       - name: Close Company if the release fails
         if: always() && (failure() || cancelled()) && steps.publish.outputs.attempted == 'true'
         timeout-minutes: 5
