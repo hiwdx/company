@@ -27,6 +27,8 @@ def validate(inventory, published=False):
     require(mount.get('volume') == VOLUME and mount.get('path') == '/data'
             and mount.get('size_gb') == 2 and mount.get('encrypted') is True, 'Volume identity/size changed')
     require(config['env'].get('HIWD_SEC_MAINTENANCE') == '0', 'SEC must remain disabled')
+    require(config['env'].get('HIWD_PUBLIC_RESEARCH_ENABLED', '0') == '0',
+            'Public SEC research requires a separate explicit release decision')
     if published:
         require(set(config['env'].get('HIWD_PUBLIC_HOSTS', '').split(',')) == HOSTS, 'Public hosts changed')
         services = config.get('services', [])

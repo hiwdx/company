@@ -45,7 +45,8 @@ class PublicReleaseTests(unittest.TestCase):
         return [{'id': MACHINE, 'region': 'nrt', 'state': 'stopped', 'config': {
             'guest': {'cpu_kind': 'shared', 'cpus': 1, 'memory_mb': 1024},
             'mounts': [{'volume': VOLUME, 'path': '/data', 'size_gb': 2, 'encrypted': True}],
-            'env': {'HIWD_SEC_MAINTENANCE': '0', 'HIWD_PUBLIC_HOSTS': ','.join(sorted(HOSTS))},
+            'env': {'HIWD_SEC_MAINTENANCE': '0', 'HIWD_PUBLIC_RESEARCH_ENABLED': '0',
+                    'HIWD_PUBLIC_HOSTS': ','.join(sorted(HOSTS))},
             'services': [{'autostop': True, 'autostart': True, 'min_machines_running': 0,
                           'internal_port': 8080, 'ports': [{'port': 80}, {'port': 443}]}],
         }}]
@@ -66,6 +67,7 @@ class PublicReleaseTests(unittest.TestCase):
             lambda m: m[0]['config']['mounts'][0].update(volume='vol_other'),
             lambda m: m[0]['config']['mounts'][0].update(size_gb=3),
             lambda m: m[0]['config']['env'].update(HIWD_SEC_MAINTENANCE='1'),
+            lambda m: m[0]['config']['env'].update(HIWD_PUBLIC_RESEARCH_ENABLED='1'),
             lambda m: m[0]['config']['services'][0].update(min_machines_running=1),
             lambda m: m[0]['config']['services'][0].update(autostart=False),
         ]

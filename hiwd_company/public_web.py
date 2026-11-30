@@ -1,5 +1,6 @@
 """Anonymous read-only endpoints over a release-reviewed, fixed corpus."""
 from collections import OrderedDict
+from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
 import ipaddress
@@ -13,15 +14,55 @@ from urllib.parse import parse_qs
 
 from .catalog import CIK, ROOT, normalize, search
 from .domain import ACCESSION, SHA
+from .discovery import Research, SourceUnavailable
+from .maintenance import BudgetedSEC, Ledger, Paused
 from .market_navigation import search_market
 from .reader import read_model
 from .server import ASSETS
 from .store import Store, validate_dataset
 
 QUERY_KEYS = {'/api/search': {'q'}, '/api/navigation': {'issuer'}, '/api/reports': {'cik'},
-              '/api/reader': {'cik', 'accession', 'version', 'unit'}}
+              '/api/reader': {'cik', 'accession', 'version', 'unit'}, '/api/research': {'cik'}}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+
+
+class PublicResearch(Research):
+    """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
+    def __init__(self, cache_path, budget_path, user_agent):
+        self.ledger = Ledger(budget_path)
+        super().__init__(cache_path, client=BudgetedSEC(user_agent, self.ledger))
+
+    def submit(self, cik, accession=None):
+        if not CIK.fullmatch(cik):
+            raise ValueError('invalid_cik')
+        with self.lock:
+            current = self.tasks.get(cik)
+            if current is not None and not current.done():
+                return {'status': 'pending'}
+            saved = self.cache.report(cik)
+            if saved and self.is_fresh(saved):
+                target = accession or saved.get('latest_accession')
+                report = saved.get('report', {})
+                if (report.get('requested_accession') == target
+                        and report.get('status') in ('verified', 'document_only', 'unsupported', 'revision_pending', 'no_filing')
+                        and self.clock() - datetime.fromisoformat(report['checked_at']) < RESULT_TTL):
+                    return saved
+            if any(not task.done() for task in self.tasks.values()):
+                return {'status': 'busy'}
+            try:
+                self.ledger.reserve(cik=cik)
+            except Paused as exc:
+                return {'status': 'blocked', 'reason': str(exc), 'cached': saved}
+            self.tasks.clear()
+            self.tasks[cik] = self.pool.submit(self._run_budgeted, cik, accession)
+        return {'status': 'pending'}
+
+    def _run_budgeted(self, cik, accession):
+        result = super().run(cik, accession)
+        if result.get('verification') in ('financials_verified', 'document_verified'):
+            self.ledger.succeeded(cik)
+        return result
 
 
 class Limit:
@@ -73,9 +114,11 @@ def source_bucket(env, trust_fly_proxy):
 
 
 class Reader:
-    def __init__(self, catalogue, store):
+    def __init__(self, catalogue, store, research=None):
         self.issuers = catalogue['issuers']
         self.navigation = catalogue['navigation']
+        self.store = store
+        self.research = research
         allowed = {row['cik'] for row in self.issuers}
         self.reports = {cik: {} for cik in allowed}
         for data in catalogue['reports']:
@@ -95,10 +138,25 @@ class Reader:
         if path == '/api/search':
             text = q.get('q', '')
             market = search_market(text, self.navigation)
-            entries = market or search(text, self.issuers)
+            if market:
+                return 200, {'status': 'ok', 'scope': 'reviewed_market_navigation', 'candidates': market}
+            entries = search(text, self.issuers)
+            if self.research and text.strip():
+                try:
+                    official = self.research.search(text)
+                    seen = {row['cik'] for row in official['candidates']}
+                    official['candidates'] += [row for row in entries if row['cik'] not in seen]
+                    for candidate in official['candidates']:
+                        candidate['has_reviewed_snapshot'] = (bool(self.reports.get(candidate['cik']))
+                                                              or bool(self.research.store.reports(candidate['cik'])))
+                    if official['candidates']:
+                        official['status'] = 'ok'
+                    return 200, official
+                except (SourceUnavailable, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    return 200, {'status': 'ok' if entries else 'source_unavailable',
+                                 'scope': 'reviewed_sample_catalog', 'reason': str(exc), 'candidates': entries}
             return 200, {'status': 'ok' if entries else 'unsupported',
-                         'scope': 'reviewed_market_navigation' if market else 'reviewed_sample_catalog',
-                         'candidates': entries}
+                         'scope': 'reviewed_sample_catalog', 'candidates': entries}
         if path == '/api/navigation':
             for row in self.navigation:
                 if row['issuer_id'] == q.get('issuer'):
@@ -112,12 +170,24 @@ class Reader:
                 or unit not in ('hundred_millions', 'millions')):
             return 400, {'status': 'invalid_query'}
         reports = self.reports.get(cik or self.default, {})
-        ordered = sorted(reports.values(), key=lambda x: (x['document']['form'] != '6-K',
-                                                          x['document']['report_end'],
-                                                          x['document']['published_on']), reverse=True)
         if path == '/api/reports':
-            return 200, {'reports': [Store.report_record(row) for row in ordered]}
-        data = reports.get(accession) if accession else (ordered[0] if ordered else None)
+            rows = [Store.report_record(row) for row in reports.values()]
+            if self.research:
+                from .server import list_reports
+                rows = list_reports(self.store, self.research, cik)
+            return 200, {'reports': sorted(rows, key=lambda row: (row.get('form') != '6-K',
+                                                                  row.get('report_end', ''),
+                                                                  row.get('published_on', '')), reverse=True)}
+        data = reports.get(accession) if accession else max(
+            reports.values(), key=lambda row: (row['document']['form'] != '6-K',
+                                                row['document']['report_end'],
+                                                row['document']['published_on']), default=None)
+        if self.research and cik and accession:
+            data = self.research.store.read(cik, accession, version)
+            if data and data.get('schema_version') == 3:
+                data = None
+            if data is None:
+                data = reports.get(accession)
         if data is None or (version and data['document']['original_sha256'] != version):
             return 404, {'status': 'not_found'}
         return 200, read_model(data, '1000000' if unit == 'millions' else '100000000')
@@ -126,8 +196,9 @@ class Reader:
 def response(start, status, body, mime='application/json', cache=False, head=False):
     if not isinstance(body, bytes):
         body = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
-    reasons = {200: 'OK', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found',
-               405: 'Method Not Allowed', 429: 'Too Many Requests'}
+    reasons = {200: 'OK', 202: 'Accepted', 400: 'Bad Request', 403: 'Forbidden',
+               404: 'Not Found', 405: 'Method Not Allowed', 429: 'Too Many Requests',
+               503: 'Service Unavailable'}
     headers = [('Content-Type', mime), ('Content-Length', str(len(body))),
                ('Cache-Control', 'public, max-age=60' if cache else 'no-store'),
                ('X-Robots-Tag', 'noindex, nofollow'), ('X-Content-Type-Options', 'nosniff'),
@@ -141,8 +212,9 @@ def response(start, status, body, mime='application/json', cache=False, head=Fal
 
 
 class PublicWeb:
-    def __init__(self, reader, hosts, *, trust_fly_proxy=False, limit=None):
+    def __init__(self, reader, hosts, *, trust_fly_proxy=False, limit=None, research=None):
         self.reader, self.hosts, self.trust_fly_proxy = reader, frozenset(hosts), trust_fly_proxy
+        self.research = research
         self.limit = limit or Limit()
         self.assets = {path: ((ROOT / file).read_bytes(), mime) for path, (file, mime) in ASSETS.items()}
         homepage, mime = self.assets['/']
@@ -158,6 +230,30 @@ class PublicWeb:
             return send(200, {'status': 'ready'})
         if not self.limit.take(source_bucket(env, self.trust_fly_proxy)):
             return send(429, {'status': 'rate_limited'})
+        if path == '/api/research' and method == 'POST':
+            if self.research is None:
+                return send(404, {'status': 'not_found'})
+            if (env.get('HTTP_ORIGIN') != 'https://' + host
+                    or env.get('CONTENT_TYPE', '').split(';', 1)[0].strip().lower() != 'application/json'):
+                return send(403, {'status': 'access_denied'})
+            try:
+                size = int(env.get('CONTENT_LENGTH', '0'))
+                if not 1 <= size <= 512:
+                    raise ValueError('invalid_request_size')
+                query = json.loads(env['wsgi.input'].read(size))
+                if not isinstance(query, dict) or set(query) - {'cik', 'accession'}:
+                    raise ValueError('invalid_request')
+                cik, accession = query.get('cik'), query.get('accession')
+                if not isinstance(cik, str) or not CIK.fullmatch(cik):
+                    raise ValueError('invalid_cik')
+                if accession is not None and (not isinstance(accession, str) or not ACCESSION.fullmatch(accession)):
+                    raise ValueError('invalid_accession')
+            except (ValueError, TypeError, KeyError, OSError):
+                return send(400, {'status': 'invalid_query'})
+            result = self.research.submit(cik, accession)
+            if result.get('status') in ('pending', 'busy'):
+                return send(202, result)
+            return send(200, result)
         if path not in self.assets and path not in QUERY_KEYS and path != '/healthz':
             return send(404, {'status': 'not_found'})
         if method not in ('GET', 'HEAD'):
@@ -179,8 +275,18 @@ class PublicWeb:
                 return send(400, {'status': 'invalid_query'})
             raw['q'][0] = normalize(raw['q'][0])
         params = tuple(sorted((key, value[0]) for key, value in raw.items()))
+        if path == '/api/research':
+            if self.research is None:
+                return send(404, {'status': 'not_found'})
+            cik = dict(params).get('cik')
+            if cik is None or not CIK.fullmatch(cik):
+                return send(400, {'status': 'invalid_query'})
+            return send(200, self.research.status(cik))
+        if self.research and path in ('/api/search', '/api/reports', '/api/reader'):
+            self.reader.output.cache_clear()
         status, data = self.reader.output(path, params)
-        return send(status, data, cache=(status == 200 and path != '/api/search'))
+        dynamic = self.research is not None and path in ('/api/search', '/api/reports', '/api/reader')
+        return send(status, data, cache=(status == 200 and not dynamic))
 
 
 def create_app():
@@ -193,9 +299,25 @@ def create_app():
         mounts = Path('/proc/self/mountinfo').read_text().splitlines()
         if not any(line.split()[4] == str(directory) for line in mounts):
             raise RuntimeError('a persistent volume is required')
+    sec_enabled = os.environ.get('HIWD_PUBLIC_RESEARCH_ENABLED', '0')
+    if sec_enabled not in ('0', '1'):
+        raise ValueError('invalid SEC public research setting')
     hosts = os.environ['HIWD_PUBLIC_HOSTS'].split(',')
     if not all(re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z0-9-]+|127\.0\.0\.1:\d{2,5}', h) for h in hosts):
         raise ValueError('invalid public host list')
     blob = artifact.read_bytes()
     store = Store(directory / ('published-' + sha256(blob).hexdigest() + '.sqlite'))
-    return PublicWeb(Reader(json.loads(blob), store), hosts, trust_fly_proxy=flags == '1')
+    research = None
+    if sec_enabled == '1':
+        user_agent = os.environ.get('SEC_USER_AGENT')
+        if not user_agent:
+            raise ValueError('SEC_USER_AGENT secret is required when public research is enabled')
+        if flags != '1':
+            raise ValueError('public SEC research requires the approved persistent Fly volume')
+        from .parser_confinement import isolate
+        os.environ['HIWD_REQUIRE_PARSER_SANDBOX'] = '1'
+        ledger_dir = directory / 'maintenance'
+        ledger_dir.mkdir(mode=0o700, exist_ok=True)
+        research = PublicResearch(directory / 'sec-research.sqlite', ledger_dir / 'budget.sqlite', user_agent)
+    return PublicWeb(Reader(json.loads(blob), store, research), hosts,
+                     trust_fly_proxy=flags == '1', research=research)

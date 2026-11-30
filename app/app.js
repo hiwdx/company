@@ -22,6 +22,12 @@ const sourceStatuses = {
   wrong_mime: 'SEC 返回了不支持的格式', error_document: 'SEC 返回了错误页面',
   no_periodic_filing_in_window: '时间窗内未找到定期报告',
   source_validation_failed: 'SEC 目录资料未通过校验',
+  daily_task_budget: '今日研究请求已达上限，请稍后再试。',
+  daily_request_budget: 'SEC 请求预算已用完，本轮已停止。',
+  same_issuer_already_checked_or_cooling_down: '这家公司刚完成过核验，请稍后再试。',
+  upstream_stopped: 'SEC 访问已暂停，等待人工检查。',
+  maintenance_worker_busy: '研究队列繁忙，请稍后重试。',
+  blocked: '本次研究未启动，已有核验结果仍可查看。',
   needs_semantic_review: '这份缓存需按新的主报表口径重新核验。',
   revision_pending: '修订件等待独立审核。现有已核验报告保留。',
 
