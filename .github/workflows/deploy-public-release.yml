@@ -1,0 +1,96 @@
+name: Public release (manual approval)
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full approved main commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hiwd-company-public-alpha-deploy
+  cancel-in-progress: false
+jobs:
+  gate:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.HIWD_PUBLIC_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the reviewed commit, both CI checks and the PO-only environment
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$REVIEWED_SHA" = "$GITHUB_SHA"
+          environment_api="repos/$GITHUB_REPOSITORY/environments/public-alpha"
+          gh api "$environment_api" |
+            jq -e --arg owner "$GITHUB_REPOSITORY_OWNER" '
+              [.protection_rules[] | select(.type == "required_reviewers")] as $rules
+              | ($rules | length) == 1
+                and $rules[0].prevent_self_review == false
+                and ($rules[0].reviewers | length) == 1
+                and $rules[0].reviewers[0].type == "User"
+                and $rules[0].reviewers[0].reviewer.login == $owner
+                and .deployment_branch_policy.custom_branch_policies == true' >/dev/null
+          gh api "$environment_api/deployment-branch-policies" |
+            jq -e '.total_count == 1 and .branch_policies[0].name == "main"' >/dev/null
+          for workflow in probe-checks.yml apple-reader.yml; do
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f head_sha="$GITHUB_SHA" -f branch=main -f event=push -F per_page=1 |
+              jq -e --arg sha "$GITHUB_SHA" '
+                .workflow_runs[0]
+                | .head_sha == $sha and .head_branch == "main"
+                  and .event == "push" and .status == "completed" and .conclusion == "success"' >/dev/null
+          done
+  deploy:
+    needs: gate
+    runs-on: ubuntu-latest
+    environment: public-alpha
+    timeout-minutes: 20
+    steps:
+      - name: Verify that the PO approved this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --arg owner "$GITHUB_REPOSITORY_OWNER" '
+              any(.[]; .state == "approved" and .user.login == $owner
+                  and any(.environments[]; .name == "public-alpha"))' >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - name: Verify the existing Tokyo Machine and volume
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN"
+          timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          python deployment/check_release_resources.py /tmp/company-machines.json
+      - name: Publish the approved release to the existing Machine
+        id: publish
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "attempted=true" >> "$GITHUB_OUTPUT"
+          timeout --kill-after=10s 10m flyctl deploy --app hiwd-company-alpha --config fly.release.toml --ha=false --local-only
+      - name: Verify the release and resource identity
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          python deployment/check_release_resources.py /tmp/company-machines.json --published
+          curl --fail --silent --show-error --max-time 30 https://company.hiwd.com/healthz
+      - name: Close Company if the release fails
+        if: always() && (failure() || cancelled()) && steps.publish.outputs.attempted == 'true'
+        timeout-minutes: 5
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
+        run: sh deployment/stop-fly-alpha.sh
