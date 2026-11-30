@@ -269,19 +269,24 @@ async function findCompanies(event) {
         : '当前可用的发行人目录未匹配此查询。';
       return;
     }
+    const openResult = issuer => {
+      $('company-query').value = issuer.matched_tickers?.[0] || issuer.securities[0]?.ticker || query;
+      $('search-status').textContent = '';
+      if (issuer.kind === 'market_navigation') selectNavigation(issuer);
+      else selectIssuer(issuer, null, data.scope === 'sec_directory');
+      $('company-title').tabIndex = -1;
+      $('company-title').focus({preventScroll: true});
+    };
+    if (data.candidates.length === 1) {
+      openResult(data.candidates[0]);
+      return;
+    }
     $('search-status').textContent = '找到 ' + data.candidates.length + ' 个发行人。请选择一项。';
     for (const issuer of data.candidates) {
       const item = el('li'), button = el('button', 'candidate', issuer.name);
       button.type = 'button';
       button.append(el('small', '', issuer.securities.map(s => s.ticker + ' · ' + s.exchange + ' · ' + s.type).join(' / ')));
-      button.addEventListener('click', () => {
-        $('company-query').value = issuer.matched_tickers[0] || issuer.securities[0].ticker;
-        $('search-status').textContent = '';
-        if (issuer.kind === 'market_navigation') selectNavigation(issuer);
-        else selectIssuer(issuer, null, data.scope === 'sec_directory');
-        $('company-title').tabIndex = -1;
-        $('company-title').focus({preventScroll: true});
-      });
+      button.addEventListener('click', () => openResult(issuer));
       item.append(button);
       list.append(item);
     }
