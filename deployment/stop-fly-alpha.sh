@@ -24,6 +24,12 @@ fi
 config=$(mktemp)
 trap 'rm -f "$config"' EXIT
 flyctl machine cordon "$machine_id" --app "$app"
+inventory=$(machines)
+if ! printf '%s\n' "$inventory" | jq -e --arg id "$machine_id" '
+    any(.[]; .id == $id and .state == "stopped")' >/dev/null; then
+  flyctl machine stop "$machine_id" --app "$app" --signal SIGTERM --timeout 15 --wait-timeout 45s
+fi
+
 current=$(flyctl machine status "$machine_id" --app "$app" --display-config)
 service_count=$(printf '%s\n' "$current" | jq -er '
   if type == "object" then (.services // []) | length else error("Invalid Machine config") end')
@@ -31,12 +37,6 @@ if [ "$service_count" -gt 0 ]; then
   printf '%s\n' "$current" | jq '.services = []' > "$config"
   flyctl machine update "$machine_id" --app "$app" \
     --machine-config "$config" --skip-start --skip-health-checks
-fi
-
-inventory=$(machines)
-if ! printf '%s\n' "$inventory" | jq -e --arg id "$machine_id" '
-    any(.[]; .id == $id and .state == "stopped")' >/dev/null; then
-  flyctl machine stop "$machine_id" --app "$app" --signal SIGTERM --timeout 15 --wait-timeout 45s
 fi
 
 inventory=$(machines)

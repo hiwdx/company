@@ -69,7 +69,7 @@ flyctl volumes create company_public_data --app "$APP" --region nrt \
 
 ### 到点关停或异常关停
 
-GitHub 托管运行器在获批截止时间执行 `deployment/stop-fly-alpha.sh`。工作流在实际发布前要求剩余时间大于两分钟且不超过两小时，并为关停留出时间。部署尝试失败时立即执行关停。脚本仅对东京的 Company 单机阻断 Fly Proxy 路由、移除公开服务并停止机器，检查机器已停且没有公开服务。公开仓库使用标准托管运行器。PO 同时在自己手机设截止闹钟，并在关闭 Codex 会话后也能从 GitHub 和 Fly 核对结果。运行器失联、被强制取消或 Fly API 失败时，PO 按下列步骤接手。 [GitHub 计费](https://docs.github.com/en/billing/concepts/product-billing/github-actions) · [Fly Proxy 路由](https://docs.fly.io/machines/api/machines-resource#route-requests-away-from-or-back-to-a-machine)
+GitHub 托管运行器在获批截止时间执行 `deployment/stop-fly-alpha.sh`。工作流在实际发布前要求剩余时间大于两分钟且不超过两小时，并为关停留出时间。部署尝试失败时立即执行关停。脚本仅对东京的 Company 单机阻断 Fly Proxy 路由、停止机器并移除公开服务，检查机器已停且没有公开服务。公开仓库使用标准托管运行器。PO 同时在自己手机设截止闹钟，并在关闭 Codex 会话后也能从 GitHub 和 Fly 核对结果。运行器失联、被强制取消或 Fly API 失败时，PO 按下列步骤接手。 [GitHub 计费](https://docs.github.com/en/billing/concepts/product-billing/github-actions) · [Fly Proxy 路由](https://docs.fly.io/machines/api/machines-resource#route-requests-away-from-or-back-to-a-machine)
 
 ### PO 紧急关停
 
@@ -88,7 +88,7 @@ flyctl ips list --app "$APP"
 sh deployment/stop-fly-alpha.sh
 ```
 
-3. 若脚本报错，在 Fly 命令行核实 Company 机器 ID、卷与控制台状态。先用 `flyctl machine cordon "$MACHINE_ID" --app "$APP"` 断开路由。用 `flyctl machine status "$MACHINE_ID" --app "$APP" --display-config` 保存至只有本人能读的临时文件，仅将 `services` 改为 `[]`。用 `flyctl machine update "$MACHINE_ID" --app "$APP" --machine-config "$NO_PUBLIC_SERVICES_JSON" --skip-start --skip-health-checks` 应用；仍在运行时执行 `flyctl machine stop "$MACHINE_ID" --app "$APP" --signal SIGTERM --timeout 15`。
+3. 若脚本报错，在 Fly 命令行核实 Company 机器 ID、卷与控制台状态。先用 `flyctl machine cordon "$MACHINE_ID" --app "$APP"` 断开路由。机器若还在运行，执行 `flyctl machine stop "$MACHINE_ID" --app "$APP" --signal SIGTERM --timeout 15` 并确认已停。用 `flyctl machine status "$MACHINE_ID" --app "$APP" --display-config` 保存至只有本人能读的临时文件，仅将 `services` 改为 `[]`。用 `flyctl machine update "$MACHINE_ID" --app "$APP" --machine-config "$NO_PUBLIC_SERVICES_JSON" --skip-start --skip-health-checks` 应用。
 4. 从独立普通网络访问该 Fly 域名的 HTTPS 和 HTTP，确认均不能读取应用。复核 `flyctl machine list --app "$APP"` 仍显示 `stopped`，公开 IP 已清理，无剩余部署或待审批运行。移除 GitHub 环境的短期部署令牌并保留机器、卷和核验记录。若外部请求还能唤醒，继续保持部署冻结并处理 Fly 路由。记录快照和停止态静态费用，销毁或再启动须另行确认。
 
 首次试运行若无已验收镜像，执行关停并保留原卷等候修复审核。后续回滚仅在入口关闭期间使用记录的最后一个通过验收的镜像 digest，先复核发布权利和 SQLite 兼容性，经批准后再验证同卷读取及重新开放入口。
