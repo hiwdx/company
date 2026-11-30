@@ -8,6 +8,8 @@ function el(tag, className = '', value) {
   return node;
 }
 
+const published = document.documentElement.dataset.runtime === 'public';
+if (published) $('search-scope').textContent = '输入公司名称或证券代码，例如 AAPL、TSM、600519.SH。';
 const sections = ['overview', 'financials', 'announcements', 'reporting'];
 const initial = new URL(location.href).searchParams;
 const currencyNames = {USD: '美元', TWD: '新台币'};
@@ -259,7 +261,8 @@ async function findCompanies(event) {
     if (lookupID !== searchID) return;
     $('directory-status').textContent = data.directory
       ? ('SEC 目录 · ' + data.directory.date + (data.directory.cache === 'stale' ? ' · 缓存已过期' : ''))
-      : data.scope === 'reviewed_market_navigation' ? '港股 / A 股样本 · 官方入口' : '当前只查询可用的本地审阅样本。';
+      : data.scope === 'reviewed_market_navigation' ? '港股 / A 股样本 · 官方入口'
+      : published ? '公开试用仅覆盖已核验且获准公开的样本。' : '当前只查询可用的本地审阅样本。';
     if (!data.candidates.length) {
       $('search-status').textContent = data.status === 'source_unavailable'
         ? (sourceStatuses[data.reason] || 'SEC 目录暂不可用。')
@@ -422,7 +425,7 @@ function render(data) {
   const mode = data.acquisition_mode === 'sec_on_demand' ? 'SEC 按需核验' :
     data.acquisition_mode === 'manual_import' ? '人工导入原文' : 'SEC 官方快照';
   $('snapshot-label').textContent = mode + ' · ' + (data.rows.length ? '已核验' : '仅原文');
-  $('provenance-mode').textContent = mode + ' · 核验日 ' + doc.reviewed_on + ' · 本地读取';
+  $('provenance-mode').textContent = mode + ' · 核验日 ' + doc.reviewed_on + (published ? ' · 公开快照' : ' · 本地读取');
   const unit = $('unit');
   unit.options[0].textContent = '亿' + currencyNames[data.currency];
   unit.options[1].textContent = '百万' + currencyNames[data.currency];

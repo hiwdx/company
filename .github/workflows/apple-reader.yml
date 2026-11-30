@@ -20,3 +20,70 @@ jobs:
       - run: python -m compileall -q hiwd_company scripts
       - run: node --check app/app.js
       - run: sh -n scripts/start_local.sh
+  public-alpha:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s deployment/tests -v
+      - name: Validate one offline Fly machine
+        run: |
+          python - <<'PY'
+          import tomllib
+          from pathlib import Path
+          config = tomllib.loads(Path('fly.toml').read_text())
+          assert config['env']['HIWD_SEC_MAINTENANCE'] == '0'
+          assert config['env']['HIWD_PUBLIC_HOSTS'] == config['app'] + '.fly.dev'
+          assert config['http_service']['auto_stop_machines'] == 'stop'
+          assert config['http_service']['min_machines_running'] == 0
+          assert len(config['mounts']) == len(config['vm']) == 1 and config['vm'][0]['cpus'] == 1
+          PY
+      - run: docker build --tag hiwd-company-public:ci .
+      - name: Isolated parser handles a known financial filing under seccomp
+        run: |
+          docker run --rm --network none --entrypoint python \
+            -v "${{ github.workspace }}/tests:/app/tests:ro" --env HIWD_REQUIRE_PARSER_SANDBOX=1 --env PYTHONPATH=/app/tests hiwd-company-public:ci \
+            -m unittest test_on_demand.AutomaticExtractionTests.test_subprocess_accepts_exact_source_bytes_and_rejects_wrong_receipt
+      - name: Smoke test public container with all external networking disabled
+        run: |
+          docker run -d --name hiwd-ci --network none \
+            --volume hiwd-ci-data:/data -e HIWD_FLY_PROXY=1 -e HIWD_PUBLIC_HOSTS=hiwd-company-alpha.fly.dev \
+            hiwd-company-public:ci
+          trap 'docker logs hiwd-ci; docker rm -f hiwd-ci; docker volume rm hiwd-ci-data' EXIT
+          for i in $(seq 1 12); do
+            if docker exec hiwd-ci python -c 'import urllib.request as u; print(u.urlopen(u.Request("http://127.0.0.1:8080/healthz",headers={"Host":"hiwd-company-alpha.fly.dev"}),timeout=1).status)'; then
+              break
+            fi
+            test "$i" != 12
+            sleep 1
+          done
+          docker exec -i hiwd-ci python - <<'PY'
+          from http.client import HTTPConnection
+          import json
+
+          def check(method, path, status):
+              conn = HTTPConnection('127.0.0.1', 8080, timeout=2)
+              try:
+                  conn.request(method, path, headers={'Host': 'hiwd-company-alpha.fly.dev'})
+                  response = conn.getresponse()
+                  assert response.status == status, (path, response.status, status)
+                  assert 'noindex' in response.getheader('X-Robots-Tag')
+                  return response.read()
+              finally:
+                  conn.close()
+
+          assert json.loads(check('GET', '/api/reader', 200))['rows']
+          assert not json.loads(check('GET', '/api/reader?cik=0001046179&accession=0001046179-26-000801', 200))['rows']
+          check('POST', '/api/research', 404)
+          check('GET', '/data/public.sqlite', 404)
+          PY
+          docker restart hiwd-ci
+          for i in $(seq 1 12); do
+            if docker exec hiwd-ci python -c 'import urllib.request as u, json; m=json.load(u.urlopen(u.Request("http://127.0.0.1:8080/api/reader",headers={"Host":"hiwd-company-alpha.fly.dev"}),timeout=1)); assert m["rows"]'; then
+              break
+            fi
+            test "$i" != 12
+            sleep 1
+          done

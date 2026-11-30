@@ -1,0 +1,46 @@
+name: Public Alpha deployment (manual approval)
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full approved main commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: hiwd-company-public-alpha-deploy
+  cancel-in-progress: false
+jobs:
+  gate:
+    if: github.ref == 'refs/heads/main' && vars.HIWD_PUBLIC_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the approved commit and protected environment
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$REVIEWED_SHA" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/environments/public-alpha" --jq '.protection_rules' |
+            jq -e 'any(.[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)' >/dev/null
+  deploy:
+    needs: gate
+    runs-on: ubuntu-latest
+    environment: public-alpha
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - name: Deploy only to the provisioned Company app
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
+        run: |
+          set -eu
+          test -n "$FLY_API_TOKEN"
+          flyctl status --app hiwd-company-alpha
+          flyctl deploy --app hiwd-company-alpha --config fly.toml --ha=false --local-only

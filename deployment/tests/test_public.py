@@ -1,0 +1,119 @@
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from hiwd_company.public_web import Limit, PublicWeb, Reader, source_bucket
+from hiwd_company.publication import build
+from hiwd_company.store import Store
+
+HOST = 'hiwd-company-alpha.fly.dev'
+
+
+class PublicReaderTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.catalogue = build()
+        self.store = Store(self.root / 'public.sqlite')
+        self.app = PublicWeb(Reader(self.catalogue, self.store), (HOST, 'company.hiwd.com'))
+
+    def request(self, path, method='GET', query=None, **headers):
+        result = []
+        payload = b''.join(self.app({
+            'PATH_INFO': path, 'REQUEST_METHOD': method, 'QUERY_STRING': urlencode(query or {}),
+            'HTTP_HOST': HOST, 'REMOTE_ADDR': '192.0.2.1', **headers,
+        }, lambda status, attrs: result.extend((int(status.split()[0]), dict(attrs)))))
+        return result[0], result[1], payload
+
+    def test_anonymous_read_and_scope(self):
+        for path in ('/', '/app.js', '/style.css', '/manifest.webmanifest', '/healthz'):
+            status, headers, _ = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(headers['X-Robots-Tag'], 'noindex, nofollow')
+        _, headers, data = self.request('/api/reader')
+        decoded = json.loads(data)
+        self.assertTrue(decoded['rows'])
+        self.assertEqual(decoded['narrative'], [])
+        self.assertEqual(decoded['segments'], [])
+        self.assertIn('public', headers['Cache-Control'])
+        _, _, data = self.request('/api/search', query={'q': 'missing-sample'})
+        self.assertEqual(json.loads(data)['candidates'], [])
+        self.assertEqual(self.request('/api/reader', 'HEAD')[2], b'')
+        _, _, data = self.request('/api/search', query={'q': '600519'})
+        self.assertEqual({s['url'] for s in json.loads(data)['candidates'][0]['sources']},
+                         {'https://www.sse.com.cn/'})
+
+    def test_admin_absent_on_both_hosts_even_with_claimed_privilege(self):
+        for index, host in enumerate((HOST, 'company.hiwd.com'), 11):
+            for path in ('/api/research', '/admin', '/api/admin', '/data/reader.sqlite', '/.env'):
+                for method in ('GET', 'POST'):
+                    self.assertEqual(self.request(path, method, HTTP_HOST=host,
+                                                  HTTP_CF_ACCESS_AUTHENTICATED_USER_EMAIL='somebody@example.invalid',
+                                                  HTTP_X_FORWARDED_USER='admin',
+                                                  REMOTE_ADDR=f'192.0.2.{index}')[0], 404)
+        self.assertEqual(self.request('/api/search', 'POST', REMOTE_ADDR='192.0.2.9')[0], 405)
+        self.assertEqual(self.request('/api/reader', HTTP_HOST='foreign.invalid')[0], 403)
+        self.assertEqual(self.request('/api/reader', HTTP_ORIGIN='https://foreign.invalid')[0], 403)
+
+    def test_validation_exact_versions_and_shared_cache(self):
+        _, _, raw = self.request('/api/reports', query={'cik': '0001046179'})
+        reports = json.loads(raw)['reports']
+        record = next(r for r in reports if r['form'] == '6-K')
+        link = {'cik': '0001046179', 'accession': record['accession'], 'version': record['sha256']}
+        _, _, raw = self.request('/api/reader', query=link)
+        model = json.loads(raw)
+        self.assertEqual(model['rows'], [])
+        self.assertTrue(model['document']['attachments'])
+        self.assertEqual(self.request('/api/reader', query={**link, 'version': 'f' * 64})[0], 404)
+        self.assertEqual(self.request('/api/search', query={'q': 'x', 'url': 'https://foreign.invalid'})[0], 400)
+        hit = self.app.reader.output.cache_info().hits
+        self.request('/api/reader', query=link, REMOTE_ADDR='192.0.2.22')
+        self.assertEqual(self.app.reader.output.cache_info().hits, hit + 1)
+
+    def test_restart_and_sqlite_backup_restore(self):
+        backup = self.root / 'restored.sqlite'
+        with sqlite3.connect(self.store.path) as original, sqlite3.connect(backup) as restored:
+            original.backup(restored)
+            self.assertEqual(restored.execute('PRAGMA quick_check').fetchone(), ('ok',))
+        rebuilt = PublicWeb(Reader(self.catalogue, Store(backup)), (HOST,))
+        with patch.object(self, 'app', rebuilt):
+            _, _, data = self.request('/api/reader')
+            self.assertEqual(json.loads(data)['issuer']['cik'], '0000320193')
+
+    def test_changed_report_file_fails_publication(self):
+        from hiwd_company.catalog import ROOT
+        (self.root / 'deployment').mkdir()
+        manifest = json.loads((ROOT / 'deployment/publication.json').read_bytes())
+        entry = manifest['reports'][0]
+        (self.root / 'deployment/publication.json').write_text(json.dumps({**manifest, 'reports': [entry]}))
+        (self.root / 'data/reports').mkdir(parents=True)
+        (self.root / ('data/reports/' + entry['accession'] + '.json')).write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'publication_hash_mismatch'):
+            build(self.root)
+
+
+class TrafficTests(unittest.TestCase):
+    def test_bounded_buckets_and_global_limit(self):
+        clock = [0]
+        local = Limit(lambda: clock[0], max_sources=2)
+        self.assertTrue(all(local.take('first') for _ in range(14)))
+        self.assertFalse(local.take('first'))
+        self.assertTrue(all(local.take('second') for _ in range(14)))
+        self.assertTrue(local.take('third'))
+        self.assertTrue(local.take('another'))
+        self.assertFalse(local.take('a-new-source'))
+        self.assertEqual(len(local.sources), 2)
+        clock[0] = 150
+        self.assertTrue(local.take('new-for-next-window'))
+        self.assertEqual(len(local.sources), 1)
+
+    def test_forwarded_headers_have_no_identity_or_source_authority_outside_proxy(self):
+        base = {'REMOTE_ADDR': '192.0.2.1', 'HTTP_X_FORWARDED_FOR': '203.0.113.2',
+                'HTTP_FLY_CLIENT_IP': '2001:db8::ff', 'HTTP_FLY_FORWARDED_PORT': '443'}
+        self.assertEqual(source_bucket(base, False), '192.0.2.1')
+        self.assertEqual(source_bucket(base, True), '2001:db8::/64')
