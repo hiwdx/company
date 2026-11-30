@@ -21,8 +21,9 @@ if [ -z "$machine_id" ]; then
   exit 0
 fi
 
-config=$(mktemp)
-trap 'rm -f "$config"' EXIT
+config_dir=$(mktemp -d)
+config="$config_dir/machine.json"
+trap 'rm -f "$config"; rmdir "$config_dir"' EXIT
 flyctl machine cordon "$machine_id" --app "$app"
 inventory=$(machines)
 if ! printf '%s\n' "$inventory" | jq -e --arg id "$machine_id" '
@@ -36,7 +37,7 @@ service_count=$(printf '%s\n' "$current" | jq -er '
 if [ "$service_count" -gt 0 ]; then
   printf '%s\n' "$current" | jq '.services = []' > "$config"
   flyctl machine update "$machine_id" --app "$app" \
-    --machine-config "$config" --skip-start --skip-health-checks
+    --machine-config "$config" --skip-start --skip-health-checks --yes
 fi
 
 inventory=$(machines)
