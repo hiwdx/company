@@ -1,5 +1,6 @@
 """Immutable reviewed filings with transactional logical report heads."""
 from datetime import date
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -69,10 +70,11 @@ def validate_dataset(data):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, max_bytes=None):
         self.path = Path(path)
+        self.max_bytes = max_bytes
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS report_versions (
                     cik TEXT NOT NULL, accession TEXT NOT NULL, sha TEXT NOT NULL,
@@ -109,13 +111,21 @@ class Store:
     def connect(self):
         db = sqlite3.connect(self.path)
         db.execute('PRAGMA foreign_keys=ON')
+        if self.max_bytes:
+            page_size = db.execute('PRAGMA page_size').fetchone()[0]
+            pages = max(1, self.max_bytes // page_size)
+            db.execute(f'PRAGMA max_page_count={pages}')
         return db
+
+    def storage_bytes(self):
+        return sum(Path(str(self.path) + suffix).stat().st_size
+                   for suffix in ('', '-wal', '-shm', '-journal') if Path(str(self.path) + suffix).exists())
 
     def put(self, data, supersedes=None, *, seed=False):
         validate_dataset(data)
         if data['document']['form'].endswith('/A'):
             raise EvidenceError('amendment_requires_review')
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             return self._put(db, data, supersedes, seed)
 
@@ -161,7 +171,7 @@ class Store:
         return 'imported'
 
     def reports(self, cik):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             rows = db.execute("""SELECT COALESCE(a.payload,v.payload) FROM report_heads h
                                  JOIN report_versions v USING(cik,accession,sha)
                                  LEFT JOIN report_attestations a USING(cik,accession,sha)
@@ -178,7 +188,7 @@ class Store:
                 'status': status, 'sha256': doc['original_sha256'], 'verified_at': doc.get('observed_at')}
 
     def read(self, cik=None, accession=None, sha=None):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             if accession and sha:
                 row = db.execute('''SELECT COALESCE(a.payload,v.payload) FROM report_versions v
                                     LEFT JOIN report_attestations a USING(cik,accession,sha)
@@ -200,7 +210,7 @@ class Store:
             raise EvidenceError('full_semantic_attestation_required')
         doc, cik = data['document'], data['issuer']['cik']
         key = (cik, doc['accession'], doc['original_sha256'])
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             saved = db.execute('SELECT payload FROM report_versions WHERE cik=? AND accession=? AND sha=?', key).fetchone()
             if not saved:
@@ -276,7 +286,7 @@ class Store:
         if not doc['form'].endswith('/A'):
             raise EvidenceError('not_an_amendment')
         key = (cik, doc['accession'], doc['original_sha256'])
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             prior = self.revision_baseline(db, cik, doc)
             new = json.dumps(data, ensure_ascii=False, sort_keys=True)
@@ -303,7 +313,7 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def revision_review(self, cik, accession, sha):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             row = db.execute('''SELECT payload,approved_review FROM revision_candidates
                                 WHERE cik=? AND accession=? AND sha=?''', (cik, accession, sha)).fetchone()
             if not row:
@@ -318,7 +328,7 @@ class Store:
         """Promote only a reviewed, complete restatement of the active evidence."""
         if not isinstance(review.get('note'), str) or not review['note'].strip():
             raise EvidenceError('revision_review_note_required')
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT payload,approved_review FROM revision_candidates
                                 WHERE cik=? AND accession=? AND sha=?''', (cik, accession, sha)).fetchone()

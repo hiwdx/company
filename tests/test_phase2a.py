@@ -219,7 +219,9 @@ class RetryCache(unittest.TestCase):
             data = extracted()
             research.store.put(data)
             receipt = {'report': {'checked_at': STAMP}, 'receipts': {}, 'directory_status': 'observed'}
-            record = {'original_url': data['document']['original_url'], 'accession': ACC, 'is_amendment': False}
+            record = {'original_url': data['document']['original_url'], 'accession': ACC,
+                      'report_end': data['document']['report_end'], 'form': data['document']['form'],
+                      'is_amendment': False}
             try:
                 with patch.object(research.source, 'fetch', side_effect=SourceUnavailable('fetch_failed')):
                     research.materialize(ISSUER, {}, record, receipt, research.store.reports(CIK))

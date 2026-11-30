@@ -23,18 +23,20 @@ def list_reports(store, research, cik):
     if not research:
         return local
     result = research.cache.report(cik)
-    if not result:
-        return local
     verified = {row['accession']: row for row in research.store.reports(cik)}
     baseline = {row['accession']: row for row in local}
+    durable = {**baseline, **verified}
+    if not result:
+        return sorted(durable.values(), key=lambda row: (row.get('report_end', ''), row.get('published_on', '')),
+                      reverse=True)
     rows = []
     for item in result['history']:
         accession = item['accession']
         state = 'revision_pending' if item['is_amendment'] else 'discovered'
-        prepared = verified.get(accession) or baseline.get(accession) or {'status': state}
+        prepared = durable.get(accession) or {'status': state}
         rows.append({'label': item['report_end'], **prepared, **item})
     seen = {item['accession'] for item in rows}
-    return rows + [item for item in local if item['accession'] not in seen]
+    return rows + [item for item in durable.values() if item['accession'] not in seen]
 
 
 def handler_for(store, research=None):

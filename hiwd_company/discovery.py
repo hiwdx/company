@@ -1,5 +1,6 @@
 """On-demand SEC directory, filings and bounded local cache."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -19,10 +20,16 @@ from .store import Store
 
 
 DATA = 'https://data.sec.gov'
-HISTORY_DAYS = 400
+HISTORY_DAYS = 1100
 MAX_ARCHIVE_PAGES = 4
 MAX_CACHE_BYTES = 96 * 1024 * 1024
+MAX_SOURCE_DB_BYTES = 128 * 1024 * 1024
+MAX_REPORT_DB_BYTES = 512 * 1024 * 1024
+MAX_LEDGER_DB_BYTES = 8 * 1024 * 1024
+FAILURE_BACKOFF = timedelta(minutes=2)
 MAX_RESULTS = 12
+ANNUAL_TARGET = 3
+INTERIM_TARGET = 4
 RESULT_TTL = timedelta(hours=6)
 DIRECTORY_TTL = timedelta(days=1)
 ORIGINAL_TTL = timedelta(days=7)
@@ -94,45 +101,88 @@ def query_directory(catalog, query):
 
 
 class Cache:
-    def __init__(self, path):
+    def __init__(self, path, *, max_db_bytes=MAX_SOURCE_DB_BYTES, max_cache_bytes=MAX_CACHE_BYTES,
+                 clock=now):
         self.path = Path(path)
+        self.max_db_bytes = max_db_bytes
+        self.max_cache_bytes = max_cache_bytes
+        self.clock = clock
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS source_cache (
                     url TEXT PRIMARY KEY, observed_at TEXT NOT NULL, body BLOB NOT NULL, receipt TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS research (
                     cik TEXT PRIMARY KEY, observed_at TEXT NOT NULL, result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS source_failures (
+                    url TEXT PRIMARY KEY, retry_at TEXT NOT NULL, status TEXT NOT NULL);
             ''')
 
     def connect(self):
-        return sqlite3.connect(self.path)
+        db = sqlite3.connect(self.path, timeout=2)
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        db.execute(f'PRAGMA max_page_count={max(1, self.max_db_bytes // page_size)}')
+        return db
 
     def raw(self, url):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             row = db.execute('SELECT body, receipt FROM source_cache WHERE url=?', (url,)).fetchone()
         return (row[0], json.loads(row[1])) if row else None
 
     def remember(self, body, receipt):
-        with self.connect() as db:
+        if len(body) > self.max_cache_bytes:
+            return False
+        encoded = json.dumps(receipt)
+        with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute('INSERT OR REPLACE INTO source_cache VALUES (?,?,?,?)',
-                       (receipt['url'], receipt['observed_at'], body, json.dumps(receipt)))
+            previous = db.execute('SELECT length(body) FROM source_cache WHERE url=?', (receipt['url'],)).fetchone()
             size = db.execute('SELECT COALESCE(SUM(length(body)),0) FROM source_cache').fetchone()[0]
-            if size > MAX_CACHE_BYTES:
-                for url, nbytes in db.execute('SELECT url,length(body) FROM source_cache ORDER BY observed_at').fetchall():
+            needed = max(0, size - (previous[0] if previous else 0) + len(body) - self.max_cache_bytes)
+            if needed:
+                victims = db.execute('SELECT url,length(body) FROM source_cache WHERE url<>? ORDER BY observed_at',
+                                     (receipt['url'],)).fetchall()
+                for url, nbytes in victims:
                     db.execute('DELETE FROM source_cache WHERE url=?', (url,))
-                    size -= nbytes
-                    if size <= MAX_CACHE_BYTES:
+                    needed -= nbytes
+                    if needed <= 0:
                         break
+            db.execute('INSERT OR REPLACE INTO source_cache VALUES (?,?,?,?)',
+                       (receipt['url'], receipt['observed_at'], body, encoded))
+            db.execute('DELETE FROM source_failures WHERE url=?', (receipt['url'],))
+        return True
+
+    def failure(self, url):
+        with closing(self.connect()) as db, db:
+            row = db.execute('SELECT retry_at,status FROM source_failures WHERE url=?', (url,)).fetchone()
+        if not row:
+            return None
+        if self.clock() >= datetime.fromisoformat(row[0]):
+            with closing(self.connect()) as db, db:
+                db.execute('DELETE FROM source_failures WHERE url=?', (url,))
+            return None
+        return {'retry_at': row[0], 'status': row[1]}
+
+    def mark_failure(self, url, status, *, delay=FAILURE_BACKOFF):
+        retry_at = (self.clock() + delay).isoformat()
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute('INSERT OR REPLACE INTO source_failures VALUES (?,?,?)',
+                           (url, retry_at, status))
+        except sqlite3.Error:
+            return False
+        return True
+
+    def storage_bytes(self):
+        return sum(Path(str(self.path) + suffix).stat().st_size
+                   for suffix in ('', '-wal', '-shm', '-journal') if Path(str(self.path) + suffix).exists())
 
     def report(self, cik):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             row = db.execute('SELECT result FROM research WHERE cik=?', (cik,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def save_report(self, cik, result):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute('INSERT OR REPLACE INTO research VALUES(?,?,?)',
                        (cik, result['observed_at'], json.dumps(result, ensure_ascii=False)))
 
@@ -149,6 +199,11 @@ class Source:
             if saved and self.clock() - datetime.fromisoformat(saved[1]['observed_at']) < ttl:
                 body, receipt = saved
                 return body, {**receipt, 'cache': 'fresh'}
+            failed = self.cache.failure(url)
+            if failed:
+                if saved and stale:
+                    return saved[0], {**saved[1], 'cache': 'stale', 'refresh_status': failed['status']}
+                raise SourceUnavailable(failed['status'])
             if self.client:
                 received = self.client.get(url, kind)
             else:
@@ -160,17 +215,23 @@ class Source:
                 self.attempts.pop(0)
             self.attempts.append(receipt)
             if received.status == 'ok':
-                self.cache.remember(received.body, receipt)
-                return received.body, {**receipt, 'cache': 'live'}
+                try:
+                    cached = self.cache.remember(received.body, receipt)
+                except sqlite3.Error:
+                    cached = False
+                return received.body, {**receipt, 'cache': 'live' if cached else 'live_uncached'}
+            delay = timedelta(days=1) if received.status in ('authorization_blocked', 'rate_limited') else FAILURE_BACKOFF
+            self.cache.mark_failure(url, received.status, delay=delay)
             if saved and stale:
                 return saved[0], {**saved[1], 'cache': 'stale', 'refresh_status': received.status}
             raise SourceUnavailable(received.status)
 
 
 class Research:
-    def __init__(self, db, *, user_agent=None, client=None, clock=now):
-        self.cache = Cache(db)
-        self.store = Store(str(db) + '.reports.sqlite')
+    def __init__(self, db, *, user_agent=None, client=None, clock=now, cache_db_bytes=MAX_SOURCE_DB_BYTES,
+                 report_db_bytes=None):
+        self.cache = Cache(db, max_db_bytes=cache_db_bytes, clock=clock)
+        self.store = Store(str(db) + '.reports.sqlite', max_bytes=report_db_bytes)
         self.source = Source(self.cache, client or (SECClient(user_agent) if user_agent else None), clock)
         self.clock = clock
         self.lock = Lock()
@@ -206,6 +267,8 @@ class Research:
                 saved = task.result()
             except SourceUnavailable as exc:
                 return {'status': 'failed', 'reason': str(exc), 'cached': saved}
+            except sqlite3.Error:
+                return {'status': 'failed', 'reason': 'storage_limit', 'cached': saved}
             except (ValueError, KeyError, TypeError, AttributeError):
                 return {'status': 'failed', 'reason': 'source_validation_failed', 'cached': saved}
         if saved and self.clock() - datetime.fromisoformat(saved['observed_at']) >= RESULT_TTL:
@@ -287,6 +350,31 @@ class Research:
                   'index_refresh_status': index_receipt.get('refresh_status'),
                   'receipts': {'directory': directory_receipt, 'submissions': index_receipt}}
         existing = self.store.reports(cik)
+        verified_accessions = {row['accession'] for row in existing
+                               if row['status'] in ('financials_verified', 'document_verified')}
+        annual = [row for row in historical if row['form'].removesuffix('/A') in ('10-K', '20-F', '40-F')
+                  and not row['is_amendment']]
+        interim = [row for row in historical if row['form'].removesuffix('/A') == '10-Q'
+                   and not row['is_amendment']]
+        foreign_interim = [row for row in window['rows'] if row['form'].removesuffix('/A') == '6-K']
+        target_rows = annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
+        plan_accessions = [row['accession'] for row in target_rows]
+        acquisition_plan = {
+            'window_days': HISTORY_DAYS,
+            'annual_target': ANNUAL_TARGET,
+            'interim_target': INTERIM_TARGET,
+            'target_accessions': plan_accessions,
+            'verified_accessions': [key for key in plan_accessions if key in verified_accessions],
+            'pending_accessions': [key for key in plan_accessions if key not in verified_accessions],
+            'foreign_20f_accessions': [row['accession'] for row in annual
+                                       if row['form'].removesuffix('/A') == '20-F'],
+            'foreign_6k_review_candidates': [row['accessionNumber'] for row in foreign_interim],
+            'foreign_interim_classification': '6-K are not counted as interim reports until official filing content confirms that role',
+            'fetch_policy': 'one selected filing per request; verified accessions are read from the shared store',
+            'current_numeric_extraction_forms': ['10-K', '10-Q'],
+            'foreign_numeric_extraction': 'not enabled; preserve official source navigation pending a reviewed 20-F and actual interim 6-K adapter',
+        }
+        result['acquisition_plan'] = acquisition_plan
         if index_receipt['cache'] == 'stale':
             result['status'] = 'stale'
         target = accession or result['latest_accession']
@@ -308,20 +396,31 @@ class Research:
         durable = [r for r in self.store.reports(cik) if r['status'] in ('financials_verified', 'document_verified')]
         result['fetched_accessions'] = [r['accession'] for r in durable]
         result['report']['last_verified'] = next((item for item in durable if item['status'] == 'financials_verified'), None)
-        self.cache.save_report(cik, result)
+        try:
+            self.cache.save_report(cik, result)
+        except sqlite3.Error:
+            # The verified report store is authoritative; summary cache failure
+            # must not hide a report already committed there.
+            result['summary_cache_status'] = 'storage_limit'
         return result
 
     def materialize(self, issuer, chosen, record, result, existing):
         cik, url = issuer['cik'], record['original_url']
         result['selected_accession'] = record['accession']
         attempt = result['report']
-        active = next((item for item in existing if item['accession'] == record['accession']
-                       and item['status'] == 'financials_verified'), None)
-        if record['is_amendment'] and active:
-            result['verification'] = 'financials_verified'
-            attempt.update(status='verified', evidence=active)
-            return
         try:
+            active = next((item for item in existing if item['accession'] == record['accession']
+                           and item['status'] in ('financials_verified', 'document_verified')), None)
+            if active:
+                stored = self.store.read(cik, record['accession'])
+                if (not stored or stored['document']['original_url'] != url
+                        or stored['document']['report_end'] != record['report_end']
+                        or stored['document']['form'] != record['form']):
+                    raise EvidenceError('source_version_requires_review')
+                result['verification'] = stored['document']['verification_status']
+                attempt.update(status='verified' if stored['facts'] else 'document_only',
+                               evidence=self.store.report_record(stored), reused=True)
+                return
             facts, facts_receipt = self.source.fetch(f'{DATA}/api/xbrl/companyfacts/CIK{cik}.json')
             raw, original = self.source.fetch(url, 'html', ttl=ORIGINAL_TTL)
             result['receipts'].update(companyfacts=facts_receipt, original=original)
@@ -353,6 +452,10 @@ class Research:
                            else 'retryable_failure', reason=reason)
             result['verification'] = 'source_unavailable'
             result['diagnostic'] = reason
+        except sqlite3.Error:
+            result['verification'] = 'storage_limit'
+            attempt.update(status='storage_limit', reason='research_storage_limit')
+            result['diagnostic'] = 'research_storage_limit'
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             result['verification'] = 'revision_pending' if record['is_amendment'] else 'evidence_rejected'
             attempt.update(status='revision_pending' if record['is_amendment'] else 'rejected', reason=str(exc))

@@ -27,6 +27,8 @@ const sourceStatuses = {
   same_issuer_already_checked_or_cooling_down: '这家公司刚完成过核验，请稍后再试。',
   upstream_stopped: 'SEC 访问已暂停，等待人工检查。',
   maintenance_worker_busy: '研究队列繁忙，请稍后重试。',
+  storage_limit: '本地研究存储已达安全上限，已保留可用的核验报告。',
+  task_deadline: '本次研究超过时限，已保存完成核验的报告；可稍后继续。',
   blocked: '本次研究未启动，已有核验结果仍可查看。',
   needs_semantic_review: '这份缓存需按新的主报表口径重新核验。',
   revision_pending: '修订件等待独立审核。现有已核验报告保留。',
@@ -377,6 +379,10 @@ async function startResearch(accession) {
   try {
     let result = await waitForResearch(target, accession, id);
     if (id !== loadID) return;
+    if (result.status === 'already_verified') {
+      await loadReports(result.accession);
+      return;
+    }
     if (result.status === 'failed' || !result.history) {
       if (result.cached) {
         researchInfo = result.cached;

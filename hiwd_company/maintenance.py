@@ -12,10 +12,11 @@ import signal
 import socket
 import sqlite3
 import sys
+from time import monotonic
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 from .catalog import CIK
-from .discovery import Research, SourceUnavailable
+from .discovery import MAX_LEDGER_DB_BYTES, Research, SourceUnavailable
 from .sec import NoRedirect, SECClient
 
 TASKS_PER_DAY, REQUESTS_PER_DAY = 3, 16
@@ -31,18 +32,23 @@ class Deadline(BaseException):
 
 
 class Ledger:
-    def __init__(self, path, clock=lambda: datetime.now(timezone.utc)):
-        self.path, self.clock = path, clock
+    def __init__(self, path, clock=lambda: datetime.now(timezone.utc), *, max_bytes=MAX_LEDGER_DB_BYTES):
+        self.path, self.clock, self.max_bytes = Path(path), clock, max_bytes
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS spend (day TEXT PRIMARY KEY, tasks INT DEFAULT 0, requests INT DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS filings (cik TEXT PRIMARY KEY, next_at INT);
                 CREATE TABLE IF NOT EXISTS control (stop TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS public_active (cik TEXT PRIMARY KEY, started_at INT NOT NULL);
             """)
 
     @contextmanager
     def connection(self):
-        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+        db = sqlite3.connect(self.path, timeout=2)
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        db.execute(f'PRAGMA max_page_count={max(1, self.max_bytes // page_size)}')
+        with closing(db) as db, db:
             yield db
 
     def stopped(self):
@@ -53,7 +59,7 @@ class Ledger:
         with self.connection() as db:
             db.execute('INSERT OR IGNORE INTO control VALUES(?)', (state,))
 
-    def reserve(self, *, cik=None):
+    def reserve(self, *, cik=None, public=False):
         now = self.clock()
         day = now.astimezone(timezone.utc).date().isoformat()
         stamp = int(now.timestamp())
@@ -68,6 +74,10 @@ class Ledger:
                     raise Paused('daily_request_budget')
                 db.execute('UPDATE spend SET requests=requests+1 WHERE day=?', (day,))
                 return
+            if public:
+                active = db.execute('SELECT cik FROM public_active LIMIT 1').fetchone()
+                if active:
+                    raise Paused('maintenance_worker_busy')
             previous = db.execute('SELECT next_at FROM filings WHERE cik=?', (cik,)).fetchone()
             if previous and previous[0] > stamp:
                 raise Paused('same_issuer_already_checked_or_cooling_down')
@@ -75,10 +85,33 @@ class Ledger:
                 raise Paused('daily_task_budget')
             db.execute('UPDATE spend SET tasks=tasks+1 WHERE day=?', (day,))
             db.execute('INSERT OR REPLACE INTO filings VALUES(?,?)', (cik, stamp + 1800))
+            if public:
+                db.execute('INSERT OR REPLACE INTO public_active VALUES(?,?)', (cik, stamp))
 
     def succeeded(self, cik):
         with self.connection() as db:
             db.execute('UPDATE filings SET next_at=? WHERE cik=?', (int(self.clock().timestamp()) + 21600, cik))
+            db.execute('DELETE FROM public_active WHERE cik=?', (cik,))
+
+    def failed(self, cik):
+        with self.connection() as db:
+            db.execute('DELETE FROM public_active WHERE cik=?', (cik,))
+
+    def active(self, cik):
+        with self.connection() as db:
+            return db.execute('SELECT 1 FROM public_active WHERE cik=?', (cik,)).fetchone() is not None
+
+    def recover_interrupted(self, lock_path):
+        try:
+            with exclusive(lock_path):
+                with self.connection() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    ciks = [row[0] for row in db.execute('SELECT cik FROM public_active').fetchall()]
+                    db.execute('DELETE FROM public_active')
+                    db.executemany('DELETE FROM filings WHERE cik=?', ((cik,) for cik in ciks))
+                return ciks
+        except Paused:
+            return []
 
 
 def connect_public(target, timeout, source_address):
@@ -105,8 +138,10 @@ class SECTransport(HTTPSHandler):
 
 
 class BudgetedSEC(SECClient):
-    def __init__(self, contact, ledger, *, transport=None):
+    def __init__(self, contact, ledger, *, transport=None, soft_fail=False):
         self.ledger = ledger
+        self.deadline = None
+        self.soft_fail = soft_fail
         transport = transport or build_opener(ProxyHandler({}), SECTransport(), NoRedirect())
 
         class ReservedOpener:
@@ -114,6 +149,26 @@ class BudgetedSEC(SECClient):
                 ledger.reserve()
                 return transport.open(request, timeout=min(12, timeout))
         super().__init__(contact, ReservedOpener())
+
+    def set_deadline(self, deadline):
+        self.deadline = deadline
+
+    def get(self, url, expected='json'):
+        if self.deadline is not None and monotonic() >= self.deadline:
+            from .sec import SourceResult
+            return SourceResult('task_deadline')
+        try:
+            return super().get(url, expected)
+        except Paused as exc:
+            if not self.soft_fail:
+                raise
+            from .sec import SourceResult
+            return SourceResult(str(exc))
+        except sqlite3.Error:
+            if not self.soft_fail:
+                raise
+            from .sec import SourceResult
+            return SourceResult('storage_limit')
 
     def record_status(self, status, mime, expected):
         state = super().record_status(status, mime, expected)
