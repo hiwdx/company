@@ -213,7 +213,7 @@ class RetryCache(unittest.TestCase):
             finally:
                 research.close()
 
-    def test_transport_failure_keeps_directory_and_last_verified_facts(self):
+    def test_verified_report_reuses_stored_facts_without_fetching(self):
         with tempfile.TemporaryDirectory() as root:
             research = Research(Path(root) / 'cache.sqlite', clock=lambda: datetime.fromisoformat(STAMP))
             data = extracted()
@@ -223,10 +223,12 @@ class RetryCache(unittest.TestCase):
                       'report_end': data['document']['report_end'], 'form': data['document']['form'],
                       'is_amendment': False}
             try:
-                with patch.object(research.source, 'fetch', side_effect=SourceUnavailable('fetch_failed')):
+                with patch.object(research.source, 'fetch', side_effect=SourceUnavailable('fetch_failed')) as fetch:
                     research.materialize(ISSUER, {}, record, receipt, research.store.reports(CIK))
+                    fetch.assert_not_called()
                 self.assertEqual(receipt['directory_status'], 'observed')
-                self.assertEqual(receipt['report']['status'], 'retryable_failure')
+                self.assertEqual(receipt['report']['status'], 'verified')
+                self.assertTrue(receipt['report']['reused'])
                 self.assertEqual(len(research.store.read(CIK)['facts']), 2)
             finally:
                 research.close()
