@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "reports": [
+    {
+      "accession": "0000320193-24-000123",
+      "sha256": "130fa6e33387d9447cef53d8d09f74007455e30fe23e8ddf43318b083e4f9f2e",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000320193-25-000073",
+      "sha256": "9f628d6333d7ce0e73c2e4d9ed11960615cee144b2720de2c1734d82eecee650",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000320193-25-000079",
+      "sha256": "ca0b416f08aaafd0ee2e657f85d4aaad6e1d454db9260df346cec8dc75e474a8",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000320193-26-000006",
+      "sha256": "e3927d02f6c28feb2b2e5e60995f9b5fb318c29d3100464d11b188a162f5175f",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000320193-26-000013",
+      "sha256": "3f25bd3a78cd48514ec1c83462beb0a2e5a2de8bf0d31ee2cecd67d24e31d659",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000320193-26-000020",
+      "sha256": "b64dfa196b7fd0fa106d78275b5a3196f1b0f9a2d7384677d9afb219cd98e0b3",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000320193-26-000026",
+      "sha256": "b8f83a7754aaba352a228cc7468faa874f2424bb1d1c48e49ac1cc8cf747fedd",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0001045810-26-000021",
+      "sha256": "503f86b9615796faa370de584369ea8aea5511708d095368b59b6e5c7a908486",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0001046179-26-000801",
+      "sha256": "ff92c1ddc5794c0432c5f9e248b5465c8257236f18543fa710290a4a27e89e8a",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0001193125-26-323660",
+      "sha256": "f662155308c1bd370d8b683a033212b38e0bfb965ec9a820393910d4e12bfc3c",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0001628280-26-025362",
+      "sha256": "0a530f785c61562c45b25af8ffb600ca20270afea781899032d607dec1a777d3",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-11-30"
+    }
+  ],
+  "navigation": [
+    {
+      "issuer_id": "issuer:kweichow-moutai",
+      "url": "https://www.sse.com.cn/",
+      "rights": "sse_text_link_homepage",
+      "reviewed_on": "2026-11-30"
+    },
+    {
+      "issuer_id": "issuer:industrial-commercial-bank-cn",
+      "url": "https://www.sse.com.cn/",
+      "rights": "sse_text_link_homepage",
+      "reviewed_on": "2026-11-30"
+    }
+  ]
+}

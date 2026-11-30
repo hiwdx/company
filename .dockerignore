@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!app/
+!app/*
+!hiwd_company/
+!hiwd_company/*.py
+!data/
+!data/issuers.json
+!data/market-navigation.json
+!data/reports/
+!data/reports/*.json
+!deployment/
+!deployment/publication.json
+!deployment/start-public.sh

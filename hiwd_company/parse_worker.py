@@ -2,6 +2,7 @@
 import codecs
 import hashlib
 import json
+import os
 from pathlib import Path
 import resource
 import struct
@@ -27,11 +28,14 @@ def parse_in_worker(issuer, filing, html, facts, *, observed_at, companyfacts_sh
                            'companyfacts_sha256': companyfacts_sha256}, ensure_ascii=False).encode()
     if len(metadata) > MAX_META or max(len(html), len(facts)) > MAX_BODY:
         raise EvidenceError('document_worker_input_limit')
+    env = {'LANG': 'C.UTF-8'}
+    if os.environ.get('HIWD_REQUIRE_PARSER_SANDBOX') == '1':
+        env['HIWD_REQUIRE_PARSER_SANDBOX'] = '1'
     try:
         child = subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).resolve())],
                                input=HEADER.pack(len(metadata), len(html), len(facts)) + metadata + html + facts,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25,
-                               env={'LANG': 'C.UTF-8'}, check=False)
+                               env=env, check=False)
     except subprocess.TimeoutExpired as exc:
         raise EvidenceError('document_worker_timeout') from exc
     if child.returncode or len(child.stdout) > MAX_RESULT:
@@ -52,6 +56,9 @@ def worker():
     if sys.platform.startswith('linux'):
         resource.setrlimit(resource.RLIMIT_AS, (640 * 1024 * 1024, 640 * 1024 * 1024))
     codecs.lookup('utf-8-sig')
+    if os.environ.get('HIWD_REQUIRE_PARSER_SANDBOX') == '1':
+        from hiwd_company.parser_confinement import isolate
+        isolate()
     sys.addaudithook(deny_io)
     try:
         reader = sys.stdin.buffer
