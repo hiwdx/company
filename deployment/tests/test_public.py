@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -22,11 +23,14 @@ class PublicReaderTests(unittest.TestCase):
         self.store = Store(self.root / 'public.sqlite')
         self.app = PublicWeb(Reader(self.catalogue, self.store), (HOST, 'company.hiwd.com'))
 
-    def request(self, path, method='GET', query=None, **headers):
+    def request(self, path, method='GET', query=None, body=None, **headers):
         result = []
         payload = b''.join(self.app({
             'PATH_INFO': path, 'REQUEST_METHOD': method, 'QUERY_STRING': urlencode(query or {}),
-            'HTTP_HOST': HOST, 'REMOTE_ADDR': '192.0.2.1', **headers,
+            'HTTP_HOST': HOST, 'REMOTE_ADDR': '192.0.2.1',
+            'CONTENT_TYPE': 'application/json' if body is not None else '',
+            'CONTENT_LENGTH': str(len(body)) if body is not None else '0',
+            'wsgi.input': BytesIO(body or b''), **headers,
         }, lambda status, attrs: result.extend((int(status.split()[0]), dict(attrs)))))
         return result[0], result[1], payload
 
@@ -57,8 +61,60 @@ class PublicReaderTests(unittest.TestCase):
                                                   HTTP_X_FORWARDED_USER='admin',
                                                   REMOTE_ADDR=f'192.0.2.{index}')[0], 404)
         self.assertEqual(self.request('/api/search', 'POST', REMOTE_ADDR='192.0.2.9')[0], 405)
+        self.assertEqual(self.request('/api/research', 'POST', body=b'{"cik":"0000001001"}',
+                                      HTTP_ORIGIN='https://' + HOST)[0], 404)
+        self.assertEqual(self.request('/api/research', query={'cik': '0000001001'})[0], 404)
         self.assertEqual(self.request('/api/reader', HTTP_HOST='foreign.invalid')[0], 403)
         self.assertEqual(self.request('/api/reader', HTTP_ORIGIN='https://foreign.invalid')[0], 403)
+
+    def test_opted_in_public_search_and_research_are_same_origin_and_bounded(self):
+        class FakeResearch:
+            def __init__(self, root):
+                self.store = Store(root / 'research.sqlite')
+                self.calls = []
+            def search(self, query):
+                return {'status': 'ok', 'scope': 'sec_directory', 'directory': {'date': '2026-11-27', 'cache': 'fresh'},
+                        'candidates': [{'cik': '0000001001', 'name': 'Previously Unknown Inc', 'label': 'Previously Unknown Inc',
+                                        'securities': [{'ticker': 'ZZQQ', 'exchange': 'Nasdaq', 'type': 'SEC 挂牌证券'}],
+                                        'matched_tickers': ['ZZQQ']} ]}
+            def submit(self, cik, accession=None):
+                self.calls.append((cik, accession))
+                return {'status': 'pending'}
+            def status(self, cik):
+                return {'status': 'pending'}
+
+        fake = FakeResearch(self.root)
+        app = PublicWeb(Reader(self.catalogue, self.store, fake), (HOST,), research=fake)
+        def request_app(path, method='GET', query=None, body=None, **headers):
+            result = []
+            payload = b''.join(app({'PATH_INFO': path, 'REQUEST_METHOD': method,
+                                    'QUERY_STRING': urlencode(query or {}), 'HTTP_HOST': HOST,
+                                    'REMOTE_ADDR': '192.0.2.3', 'CONTENT_TYPE': 'application/json' if body else '',
+                                    'CONTENT_LENGTH': str(len(body)) if body else '0',
+                                    'wsgi.input': BytesIO(body or b''), **headers},
+                                   lambda code, attrs: result.extend((int(code.split()[0]), dict(attrs)))))
+            return result[0], result[1], payload
+        search = request_app('/api/search', query={'q': 'ZZQQ'})
+        self.assertEqual(search[0], 200)
+        result = json.loads(search[2])
+        self.assertEqual(result['scope'], 'sec_directory')
+        self.assertFalse(result['candidates'][0]['has_reviewed_snapshot'])
+        payload = b'{"cik":"0000001001"}'
+        status = []
+        body = b''.join(app({'PATH_INFO': '/api/research', 'REQUEST_METHOD': 'POST', 'QUERY_STRING': '',
+                             'HTTP_HOST': HOST, 'HTTP_ORIGIN': 'https://' + HOST, 'REMOTE_ADDR': '192.0.2.2',
+                             'CONTENT_TYPE': 'application/json', 'CONTENT_LENGTH': str(len(payload)),
+                             'wsgi.input': BytesIO(payload)},
+                            lambda code, headers: status.append(int(code.split()[0]))))
+        self.assertEqual(status, [202])
+        self.assertEqual(json.loads(body), {'status': 'pending'})
+        self.assertEqual(fake.calls, [('0000001001', None)])
+
+        wrong_origin = request_app('/api/research', 'POST', body=payload, HTTP_ORIGIN='https://outside.invalid')
+        self.assertEqual(wrong_origin[0], 403)
+        arbitrary = request_app('/api/research', 'POST', body=b'{"cik":"0000001001","url":"https://outside.invalid"}',
+                                HTTP_ORIGIN='https://' + HOST)
+        self.assertEqual(arbitrary[0], 400)
 
     def test_validation_exact_versions_and_shared_cache(self):
         _, _, raw = self.request('/api/reports', query={'cik': '0001046179'})

@@ -1,27 +1,115 @@
 """Anonymous read-only endpoints over a release-reviewed, fixed corpus."""
 from collections import OrderedDict
+from datetime import datetime
 from functools import lru_cache
-from hashlib import sha256
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 from threading import Lock
 from time import monotonic
 from urllib.parse import parse_qs
 
 from .catalog import CIK, ROOT, normalize, search
 from .domain import ACCESSION, SHA
+from .discovery import (MAX_CACHE_BYTES, MAX_LEDGER_DB_BYTES, MAX_REPORT_DB_BYTES, MAX_SOURCE_DB_BYTES,
+                        RESULT_TTL, Research, SourceUnavailable)
+from .maintenance import BudgetedSEC, Ledger, Paused, exclusive
 from .market_navigation import search_market
 from .reader import read_model
 from .server import ASSETS
 from .store import Store, validate_dataset
 
 QUERY_KEYS = {'/api/search': {'q'}, '/api/navigation': {'issuer'}, '/api/reports': {'cik'},
-              '/api/reader': {'cik', 'accession', 'version', 'unit'}}
+              '/api/reader': {'cik', 'accession', 'version', 'unit'}, '/api/research': {'cik'}}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+MAX_PUBLISHED_DB_BYTES = 64 * 1024 * 1024
+
+
+class PublicResearch(Research):
+    """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
+    REQUEST_WINDOW_SECONDS = 195
+    def __init__(self, cache_path, budget_path, user_agent, *, transport=None, clock=None,
+                 deadline_clock=monotonic):
+        self.budget_path = Path(budget_path)
+        self.deadline_clock = deadline_clock
+        self.worker_lock = self.budget_path.with_name('research-worker.lock')
+        self.ledger = Ledger(self.budget_path, **({'clock': clock} if clock else {}))
+        self.recovered_ciks = self.ledger.recover_interrupted(self.worker_lock)
+        client = BudgetedSEC(user_agent, self.ledger, transport=transport, soft_fail=True,
+                             clock=self.deadline_clock)
+        super().__init__(cache_path, client=client, **({'clock': clock} if clock else {}),
+                         cache_db_bytes=MAX_SOURCE_DB_BYTES, report_db_bytes=MAX_REPORT_DB_BYTES)
+
+    def submit(self, cik, accession=None):
+        if not CIK.fullmatch(cik):
+            raise ValueError('invalid_cik')
+        with self.lock:
+            current = self.tasks.get(cik)
+            if current is not None and not current.done():
+                return {'status': 'pending'}
+            saved = self.cache.report(cik)
+            if saved and self.is_fresh(saved):
+                target = accession or saved.get('latest_accession')
+                report = saved.get('report', {})
+                if (report.get('requested_accession') == target
+                        and report.get('status') in ('verified', 'document_only', 'unsupported', 'revision_pending', 'no_filing')
+                        and self.clock() - datetime.fromisoformat(report['checked_at']) < RESULT_TTL):
+                    return saved
+            # An explicit accession is a read/reuse request. No accession is a
+            # controlled discovery refresh, even if older verified reports exist.
+            verified = self.store.read(cik, accession) if accession else None
+            if verified and verified.get('schema_version') != 3:
+                return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
+            if any(not task.done() for task in self.tasks.values()):
+                return {'status': 'busy'}
+            try:
+                self.ledger.reserve(cik=cik, public=True)
+            except Paused as exc:
+                return {'status': 'blocked', 'reason': str(exc), 'cached': saved}
+            except sqlite3.Error:
+                return {'status': 'blocked', 'reason': 'storage_limit', 'cached': saved}
+            self.tasks.clear()
+            try:
+                self.tasks[cik] = self.pool.submit(self._run_budgeted, cik, accession)
+            except RuntimeError:
+                self.ledger.failed(cik)
+                return {'status': 'blocked', 'reason': 'maintenance_worker_busy', 'cached': saved}
+        return {'status': 'pending'}
+
+    def _run_budgeted(self, cik, accession):
+        try:
+            with exclusive(self.worker_lock):
+                if not self.ledger.active(cik):
+                    return {'status': 'failed', 'reason': 'interrupted_before_start'}
+                self.source.client.set_deadline(self.deadline_clock() + self.REQUEST_WINDOW_SECONDS)
+                try:
+                    result = super().run(cik, accession)
+                finally:
+                    self.source.client.set_deadline(None)
+                if result.get('verification') in ('financials_verified', 'document_verified'):
+                    self.ledger.succeeded(cik)
+                else:
+                    self.ledger.failed(cik)
+                return result
+        except BaseException:
+            self.ledger.failed(cik)
+            raise
+
+    def storage_usage(self):
+        return {
+            'source_cache_bytes': self.cache.storage_bytes(),
+            'report_store_bytes': self.store.storage_bytes(),
+            'budget_bytes': sum(Path(str(self.budget_path) + suffix).stat().st_size
+                                for suffix in ('', '-wal', '-shm', '-journal') if Path(str(self.budget_path) + suffix).exists()),
+            'limits_bytes': {'source_cache_db': MAX_SOURCE_DB_BYTES,
+                             'source_body_cache': MAX_CACHE_BYTES,
+                             'verified_report_store': MAX_REPORT_DB_BYTES,
+                             'budget_db': MAX_LEDGER_DB_BYTES},
+        }
 
 
 class Limit:
@@ -73,15 +161,17 @@ def source_bucket(env, trust_fly_proxy):
 
 
 class Reader:
-    def __init__(self, catalogue, store):
+    def __init__(self, catalogue, store, research=None):
         self.issuers = catalogue['issuers']
         self.navigation = catalogue['navigation']
+        self.store = store
+        self.research = research
         allowed = {row['cik'] for row in self.issuers}
         self.reports = {cik: {} for cik in allowed}
         for data in catalogue['reports']:
             validate_dataset(data)
             doc = data['document']
-            store.put(data)
+            store.put(data, seed=True)
             key = (data['issuer']['cik'], doc['accession'], doc['original_sha256'])
             verified = store.read(*key)
             if verified != data:
@@ -95,10 +185,28 @@ class Reader:
         if path == '/api/search':
             text = q.get('q', '')
             market = search_market(text, self.navigation)
-            entries = market or search(text, self.issuers)
+            if market:
+                return 200, {'status': 'ok', 'scope': 'reviewed_market_navigation', 'candidates': market}
+            entries = search(text, self.issuers)
+            if self.research and text.strip():
+                try:
+                    official = self.research.search(text)
+                    seen = {row['cik'] for row in official['candidates']}
+                    official['candidates'] += [row for row in entries if row['cik'] not in seen]
+                    for candidate in official['candidates']:
+                        candidate['has_reviewed_snapshot'] = (bool(self.reports.get(candidate['cik']))
+                                                              or bool(self.research.store.reports(candidate['cik'])))
+                    if official['candidates']:
+                        official['status'] = 'ok'
+                    return 200, official
+                except (SourceUnavailable, ValueError, KeyError, TypeError, AttributeError,
+                        OSError, sqlite3.Error) as exc:
+                    return 200, {'status': 'ok' if entries else 'source_unavailable',
+                                 'scope': 'reviewed_sample_catalog',
+                                 'reason': 'storage_limit' if isinstance(exc, sqlite3.Error) else str(exc),
+                                 'candidates': entries}
             return 200, {'status': 'ok' if entries else 'unsupported',
-                         'scope': 'reviewed_market_navigation' if market else 'reviewed_sample_catalog',
-                         'candidates': entries}
+                         'scope': 'reviewed_sample_catalog', 'candidates': entries}
         if path == '/api/navigation':
             for row in self.navigation:
                 if row['issuer_id'] == q.get('issuer'):
@@ -112,12 +220,31 @@ class Reader:
                 or unit not in ('hundred_millions', 'millions')):
             return 400, {'status': 'invalid_query'}
         reports = self.reports.get(cik or self.default, {})
-        ordered = sorted(reports.values(), key=lambda x: (x['document']['form'] != '6-K',
-                                                          x['document']['report_end'],
-                                                          x['document']['published_on']), reverse=True)
         if path == '/api/reports':
-            return 200, {'reports': [Store.report_record(row) for row in ordered]}
-        data = reports.get(accession) if accession else (ordered[0] if ordered else None)
+            rows = [Store.report_record(row) for row in reports.values()]
+            if self.research:
+                from .server import list_reports
+                rows = list_reports(self.store, self.research, cik)
+            return 200, {'reports': sorted(rows, key=lambda row: (row.get('form') != '6-K',
+                                                                  row.get('report_end', ''),
+                                                                  row.get('published_on', '')), reverse=True)}
+        data = reports.get(accession) if accession else max(
+            reports.values(), key=lambda row: (row['document']['form'] != '6-K',
+                                                row['document']['report_end'],
+                                                row['document']['published_on']), default=None)
+        if self.research and cik:
+            stored = self.research.store.read(cik, accession, version)
+            if stored and stored.get('schema_version') == 3:
+                stored = None
+            if accession:
+                data = stored or reports.get(accession)
+            elif stored:
+                candidates = [row for row in reports.values()
+                              if row.get('document', {}).get('verification_status')
+                              in ('financials_verified', 'document_verified')]
+                candidates.append(stored)
+                data = max(candidates, key=lambda row: (row['document']['report_end'],
+                                                        row['document']['published_on']), default=None)
         if data is None or (version and data['document']['original_sha256'] != version):
             return 404, {'status': 'not_found'}
         return 200, read_model(data, '1000000' if unit == 'millions' else '100000000')
@@ -126,8 +253,9 @@ class Reader:
 def response(start, status, body, mime='application/json', cache=False, head=False):
     if not isinstance(body, bytes):
         body = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
-    reasons = {200: 'OK', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found',
-               405: 'Method Not Allowed', 429: 'Too Many Requests'}
+    reasons = {200: 'OK', 202: 'Accepted', 400: 'Bad Request', 403: 'Forbidden',
+               404: 'Not Found', 405: 'Method Not Allowed', 429: 'Too Many Requests',
+               503: 'Service Unavailable'}
     headers = [('Content-Type', mime), ('Content-Length', str(len(body))),
                ('Cache-Control', 'public, max-age=60' if cache else 'no-store'),
                ('X-Robots-Tag', 'noindex, nofollow'), ('X-Content-Type-Options', 'nosniff'),
@@ -141,12 +269,32 @@ def response(start, status, body, mime='application/json', cache=False, head=Fal
 
 
 class PublicWeb:
-    def __init__(self, reader, hosts, *, trust_fly_proxy=False, limit=None):
+    def __init__(self, reader, hosts, *, trust_fly_proxy=False, limit=None, research=None):
         self.reader, self.hosts, self.trust_fly_proxy = reader, frozenset(hosts), trust_fly_proxy
+        self.research = research
         self.limit = limit or Limit()
         self.assets = {path: ((ROOT / file).read_bytes(), mime) for path, (file, mime) in ASSETS.items()}
         homepage, mime = self.assets['/']
         self.assets['/'] = (homepage.replace(b'<html lang="zh-CN">', b'<html lang="zh-CN" data-runtime="public">', 1), mime)
+
+    def storage_usage(self):
+        usage = self.research.storage_usage() if self.research else {}
+        usage['published_seed_db_bytes'] = self.reader.store.storage_bytes()
+        release_dir = self.reader.store.path.parent
+        usage['published_seed_building_bytes'] = sum(
+            Path(str(release_dir / 'published.sqlite.building') + suffix).stat().st_size
+            for suffix in ('', '-wal', '-shm', '-journal')
+            if Path(str(release_dir / 'published.sqlite.building') + suffix).exists())
+        usage['legacy_release_db_bytes'] = sum(path.stat().st_size for path in release_dir.glob('published-*.sqlite*')
+                                               if path.is_file())
+        usage['limits_bytes'] = {'source_cache_db': MAX_SOURCE_DB_BYTES,
+                                 'verified_report_store': MAX_REPORT_DB_BYTES,
+                                 'budget_db': MAX_LEDGER_DB_BYTES,
+                                 **usage.get('limits_bytes', {}),
+                                 'published_seed_db': MAX_PUBLISHED_DB_BYTES}
+        usage['configured_main_database_page_limits_sum_bytes'] = sum(usage['limits_bytes'][key]
+            for key in ('source_cache_db', 'verified_report_store', 'budget_db', 'published_seed_db'))
+        return usage
 
     def __call__(self, env, start):
         send = lambda status, body, **kw: response(start, status, body, head=env.get('REQUEST_METHOD') == 'HEAD', **kw)
@@ -158,6 +306,33 @@ class PublicWeb:
             return send(200, {'status': 'ready'})
         if not self.limit.take(source_bucket(env, self.trust_fly_proxy)):
             return send(429, {'status': 'rate_limited'})
+        if path == '/api/research' and method == 'POST':
+            if self.research is None:
+                return send(404, {'status': 'not_found'})
+            if (env.get('HTTP_ORIGIN') != 'https://' + host
+                    or env.get('CONTENT_TYPE', '').split(';', 1)[0].strip().lower() != 'application/json'):
+                return send(403, {'status': 'access_denied'})
+            try:
+                size = int(env.get('CONTENT_LENGTH', '0'))
+                if not 1 <= size <= 512:
+                    raise ValueError('invalid_request_size')
+                query = json.loads(env['wsgi.input'].read(size))
+                if not isinstance(query, dict) or set(query) - {'cik', 'accession'}:
+                    raise ValueError('invalid_request')
+                cik, accession = query.get('cik'), query.get('accession')
+                if not isinstance(cik, str) or not CIK.fullmatch(cik):
+                    raise ValueError('invalid_cik')
+                if accession is not None and (not isinstance(accession, str) or not ACCESSION.fullmatch(accession)):
+                    raise ValueError('invalid_accession')
+            except (ValueError, TypeError, KeyError, OSError):
+                return send(400, {'status': 'invalid_query'})
+            try:
+                result = self.research.submit(cik, accession)
+            except (sqlite3.Error, OSError):
+                return send(503, {'status': 'storage_limit'})
+            if result.get('status') in ('pending', 'busy'):
+                return send(202, result)
+            return send(200, result)
         if path not in self.assets and path not in QUERY_KEYS and path != '/healthz':
             return send(404, {'status': 'not_found'})
         if method not in ('GET', 'HEAD'):
@@ -179,8 +354,71 @@ class PublicWeb:
                 return send(400, {'status': 'invalid_query'})
             raw['q'][0] = normalize(raw['q'][0])
         params = tuple(sorted((key, value[0]) for key, value in raw.items()))
-        status, data = self.reader.output(path, params)
-        return send(status, data, cache=(status == 200 and path != '/api/search'))
+        if path == '/api/research':
+            if self.research is None:
+                return send(404, {'status': 'not_found'})
+            cik = dict(params).get('cik')
+            if cik is None or not CIK.fullmatch(cik):
+                return send(400, {'status': 'invalid_query'})
+            try:
+                return send(200, self.research.status(cik))
+            except (sqlite3.Error, OSError):
+                return send(503, {'status': 'storage_limit'})
+        if self.research and path in ('/api/search', '/api/reports', '/api/reader'):
+            self.reader.output.cache_clear()
+        try:
+            status, data = self.reader.output(path, params)
+        except (sqlite3.Error, OSError):
+            return send(503, {'status': 'storage_limit'})
+        dynamic = self.research is not None and path in ('/api/search', '/api/reports', '/api/reader')
+        return send(status, data, cache=(status == 200 and not dynamic))
+
+
+def _remove_sqlite_family(path):
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        candidate = Path(str(path) + suffix)
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _release_reader(directory, blob, research=None):
+    """Build an exact release seed off to the side, then atomically replace it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    catalogue = json.loads(blob)
+    published = directory / 'published.sqlite'
+    building = directory / 'published.sqlite.building'
+    lock = directory / 'published-store.lock'
+    with exclusive(lock):
+        _remove_sqlite_family(building)
+        # These are disposable seed caches from the prior per-artifact naming
+        # scheme. The stable current seed remains intact until replacement.
+        for old in directory.glob('published-*.sqlite*'):
+            if old.is_file():
+                old.unlink()
+        try:
+            store = Store(building, max_bytes=MAX_PUBLISHED_DB_BYTES)
+            reader = Reader(catalogue, store, research)
+            # Refuse to publish a partial or mixed seed if the input artifact has
+            # duplicate/invalid logical report heads or a failed SQLite write.
+            for cik, reports in reader.reports.items():
+                persisted = {row['accession'] for row in store.reports(cik)}
+                if persisted != set(reports):
+                    raise ValueError('release seed does not match artifact allowlist')
+            with building.open('rb') as fp:
+                os.fsync(fp.fileno())
+            os.replace(building, published)
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            store.path = published
+        except BaseException:
+            _remove_sqlite_family(building)
+            raise
+    return reader
 
 
 def create_app():
@@ -193,9 +431,23 @@ def create_app():
         mounts = Path('/proc/self/mountinfo').read_text().splitlines()
         if not any(line.split()[4] == str(directory) for line in mounts):
             raise RuntimeError('a persistent volume is required')
+    sec_enabled = os.environ.get('HIWD_PUBLIC_RESEARCH_ENABLED', '0')
+    if sec_enabled not in ('0', '1'):
+        raise ValueError('invalid SEC public research setting')
     hosts = os.environ['HIWD_PUBLIC_HOSTS'].split(',')
     if not all(re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z0-9-]+|127\.0\.0\.1:\d{2,5}', h) for h in hosts):
         raise ValueError('invalid public host list')
     blob = artifact.read_bytes()
-    store = Store(directory / ('published-' + sha256(blob).hexdigest() + '.sqlite'))
-    return PublicWeb(Reader(json.loads(blob), store), hosts, trust_fly_proxy=flags == '1')
+    research = None
+    if sec_enabled == '1':
+        user_agent = os.environ.get('SEC_USER_AGENT')
+        if not user_agent:
+            raise ValueError('SEC_USER_AGENT secret is required when public research is enabled')
+        if flags != '1':
+            raise ValueError('public SEC research requires the approved persistent Fly volume')
+        os.environ['HIWD_REQUIRE_PARSER_SANDBOX'] = '1'
+        ledger_dir = directory / 'maintenance'
+        ledger_dir.mkdir(mode=0o700, exist_ok=True)
+        research = PublicResearch(directory / 'sec-research.sqlite', ledger_dir / 'budget.sqlite', user_agent)
+    return PublicWeb(_release_reader(directory, blob, research), hosts,
+                     trust_fly_proxy=flags == '1', research=research)

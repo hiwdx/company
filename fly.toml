@@ -14,6 +14,7 @@ kill_timeout = 15
   HIWD_FLY_PROXY = "1"
   HIWD_PUBLIC_HOSTS = "hiwd-company-alpha.fly.dev"
   HIWD_SEC_MAINTENANCE = "0"
+  HIWD_PUBLIC_RESEARCH_ENABLED = "0"
 
 [[mounts]]
   source = "company_public_data"
