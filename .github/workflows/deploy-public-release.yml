@@ -101,6 +101,11 @@ jobs:
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
           timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
           python deployment/check_release_resources.py /tmp/company-machines.json --published
+          # A failed prior release deliberately cordons the Machine. Restore proxy routing
+          # only after confirming this is still the approved Machine and configuration.
+          timeout 30s flyctl machine uncordon 891165dc674048 --app hiwd-company-alpha
+          timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          python deployment/check_release_resources.py /tmp/company-machines.json --published
           python deployment/verify_public_release.py /tmp/company-ips.json --timeout 300 --interval 10
       - name: Close Company if the release fails
         if: always() && (failure() || cancelled()) && steps.publish.outputs.attempted == 'true'
