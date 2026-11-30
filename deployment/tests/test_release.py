@@ -75,3 +75,11 @@ class PublicReleaseTests(unittest.TestCase):
                 change(inventory)
                 with self.assertRaises(ValueError):
                     validate(inventory, published=True)
+
+    def test_release_uncordons_the_guarded_machine_before_public_health_check(self):
+        workflow = (ROOT / '.github/workflows/deploy-public-release.yml').read_text()
+        resource_guard = workflow.index('python deployment/check_release_resources.py /tmp/company-machines.json --published')
+        uncordon = workflow.index('flyctl machine uncordon 891165dc674048 --app hiwd-company-alpha')
+        public_check = workflow.index('python deployment/verify_public_release.py /tmp/company-ips.json')
+        self.assertLess(resource_guard, uncordon)
+        self.assertLess(uncordon, public_check)
