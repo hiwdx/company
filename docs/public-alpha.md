@@ -18,7 +18,7 @@
 | 休眠 | Fly Proxy 自动停止与唤醒，最低常驻数为零。一台机器对应单份 SQLite，无读写竞争或自动增加副本。公开流量与爬虫可持续唤醒，应用限流不能约束上游唤醒账单。 |
 | HTTPS 测试 | 获批后先用 Fly 自带 `https://hiwd-company-alpha.fly.dev/`。只允许实际选定 Host。动态、静态及错误响应均发送 `X-Robots-Tag: noindex, nofollow`；公开收录须另行确认。 |
 | 自定义域名 | Fly 增加 `company.hiwd.com` 证书并核对返回的验证记录。仅修改 `company` 的 DNS-only CNAME，目标为实际 app 的 `<app>.fly.dev.`，建议 TTL 300 秒；Fly 要求时仅增其返回的 `_acme-challenge.company` 或所有权记录。证书与 TLS 验证后才把新 Host 加进允许列表。主站、NS 及其他子域保持原状。 |
-| GitHub 发布 | `workflow_dispatch` 仅 main、显式提交 SHA 和仓库启用变量满足时进入。工作流还核验 GitHub 环境有指定审批人并禁止审批自己的部署，使用该环境内 Company app 限定的部署令牌。初始基础设施由获准操作创建。当前准备 PR 不包含发布凭据。 |
+| GitHub 发布 | `workflow_dispatch` 仅 main、显式提交 SHA 和仓库启用变量满足时进入。两套主分支 CI 通过后，PO 在受保护环境中人工审批本次运行，可审批本人发起的运行。工作流核对该审批并使用环境内 Company app 限定的短期部署令牌。初始基础设施由获准操作创建。当前准备 PR 不包含发布凭据。 |
 
 [Fly 自动停止](https://docs.fly.io/launch/autostop-autostart) · [Fly 配置](https://docs.fly.io/reference/configuration) · [Fly 自定义域名](https://docs.fly.io/networking/custom-domain) · [GitHub 环境审批](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment)
 
@@ -35,7 +35,7 @@
 1. 获批后创建独立加密卷，启用每日快照并保留 5 天。首次运行记录卷 ID、机器 ID、区域、Git SHA 和镜像 digest。镜像内容决定哈希命名的 SQLite；原始 Git 样本包可重建时优先重建。
 2. 有维护数据时，在认证操作终端停止新任务并取得运行锁，再在同一个停写窗口针对每个 SQLite 文件用 `sqlite3.Connection.backup` 生成一致备份副本。运行 `PRAGMA quick_check` 后才保存至本 app 的受控存储。备份不上传 GitHub，不扩大已有数据许可。恢复到独立卷，检查确切版本、权限和预算停止标记，再切换 app 机器。严禁用恢复重置当日请求预算或撤销上游拒绝。
 3. 代码故障仅在该独立 app 用已验收 digest 回退并保留卷。若退出版包含后来撤销权限的内容，停用入口并用通过审核的清单重建镜像。DNS 故障撤销本次 `company` 记录和额外证书验证记录并按原 TTL 等待。验证重启、匿名内容、管理路径、证书及只读查询。
-4. 花费异常先关闭该 app 的公网入口或自动唤醒，再停止该机，确认静态账单和卷快照仍按期计费。账单告警的触发时间与平台延迟待核实。测试初期可先约定到期关停窗口，人工确认每日运行时长、流量及累计费用。
+4. 花费异常先关闭该 app 的公网入口或自动唤醒，再停止该机，确认静态账单和卷快照仍按期计费。账单告警的触发时间与平台延迟待核实。首次试运行由 GitHub 托管运行器到期断开路由并停机，PO 用本人账号复核并清理公开入口。人工核对运行时长、流量和累计费用。 [验收与紧急关停](public-alpha-fly-acceptance.md#po-紧急关停)
 
 ## 费用估算
 
