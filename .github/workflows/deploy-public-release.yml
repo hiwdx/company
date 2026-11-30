@@ -80,14 +80,28 @@ jobs:
           set -euo pipefail
           echo "attempted=true" >> "$GITHUB_OUTPUT"
           timeout --kill-after=10s 10m flyctl deploy --app hiwd-company-alpha --config fly.release.toml --ha=false --local-only
+      - name: Restore the standard shared public addresses
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
+          if ! jq -e 'any(.[]; .Type == "shared_v4")' /tmp/company-ips.json >/dev/null; then
+            timeout 30s flyctl ips allocate-v4 --app hiwd-company-alpha --shared --yes
+          fi
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
+          if ! jq -e 'any(.[]; .Type == "v6")' /tmp/company-ips.json >/dev/null; then
+            timeout 30s flyctl ips allocate-v6 --app hiwd-company-alpha
+          fi
       - name: Verify the release and resource identity
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
         run: |
           set -euo pipefail
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
           python deployment/check_release_resources.py /tmp/company-machines.json --published
-          curl --fail --silent --show-error --max-time 30 https://company.hiwd.com/healthz
+          python deployment/verify_public_release.py /tmp/company-ips.json --timeout 300 --interval 10
       - name: Close Company if the release fails
         if: always() && (failure() || cancelled()) && steps.publish.outputs.attempted == 'true'
         timeout-minutes: 5
