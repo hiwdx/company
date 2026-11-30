@@ -5,6 +5,7 @@ from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import tempfile
 from threading import Thread
@@ -21,9 +22,9 @@ from hiwd_company.parse_worker import parse_in_worker
 from hiwd_company.sec import DIRECTORY_URL, SourceResult
 from hiwd_company.server import handler_for
 from hiwd_company.store import Store, validate_dataset
-from hiwd_company.public_web import PublicResearch, PublicWeb, Reader
+from hiwd_company.public_web import PublicResearch, PublicWeb, Reader, create_app
 from hiwd_company.publication import build
-from hiwd_company.maintenance import Ledger
+from hiwd_company.maintenance import BudgetedSEC, Ledger
 
 CIK = '0000001001'
 ACC = '0000001001-26-000002'
@@ -181,7 +182,8 @@ class PublicSECResearchE2ETests(unittest.TestCase):
 
     def test_real_public_research_pipeline_persists_and_resumes_without_sec_calls(self):
         with tempfile.TemporaryDirectory() as root, patch('hiwd_company.sec.time.sleep'):
-            clock = lambda: datetime.fromisoformat(STAMP)
+            current = [datetime.fromisoformat(STAMP)]
+            clock = lambda: current[0]
             root = Path(root)
             transport = self.offline_transport()
             cache_path, budget_path = root / 'sec.sqlite', root / 'maintenance/budget.sqlite'
@@ -229,8 +231,20 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertEqual(resumed.submit(CIK, ACC), {'status': 'already_verified', 'accession': ACC, 'cik': CIK})
             self.assertEqual(transport.calls, calls_after_research)
 
+            # No accession means a controlled refresh; existing verified data
+            # still serves reads directly, while the expired summary permits a
+            # single metadata refresh after issuer cooldown.
+            current[0] += timedelta(hours=7)
+            self.assertEqual(resumed.submit(CIK)['status'], 'pending')
+            refreshed = resumed.tasks[CIK].result(timeout=10)
+            self.assertEqual(refreshed['verification'], 'financials_verified')
+            self.assertEqual(transport.calls[len(calls_after_research):],
+                             [f'https://data.sec.gov/submissions/CIK{CIK}.json'])
+            self.assertIsNone(resumed.source.client.deadline)
+
             # A persisted in-flight reservation is released on restart; verified
             # reports remain untouched and the CIK can be retried safely.
+            current[0] += timedelta(days=1)
             interrupted_cik = '0000001002'
             resumed.ledger.reserve(cik=interrupted_cik, public=True)
             resumed.close()
@@ -244,12 +258,123 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertLessEqual(usage['report_store_bytes'], usage['limits_bytes']['verified_report_store'])
             self.assertLessEqual(usage['budget_bytes'], usage['limits_bytes']['budget_db'])
             self.assertLessEqual(usage['published_seed_db_bytes'], usage['limits_bytes']['published_seed_db'])
-            self.assertLessEqual(sum((usage['source_cache_bytes'], usage['report_store_bytes'],
-                                      usage['budget_bytes'], usage['published_seed_db_bytes']),
-                                     0), usage['configured_database_total_limit_bytes'])
+            self.assertEqual(usage['configured_main_database_page_limits_sum_bytes'],
+                             sum(usage['limits_bytes'][key] for key in
+                                 ('source_cache_db', 'verified_report_store', 'budget_db', 'published_seed_db')))
             self.assertGreater(usage['source_cache_bytes'], 0)
             self.assertGreater(usage['report_store_bytes'], 0)
             recovered.close()
+
+    def test_deadline_drops_late_responses_and_client_can_be_reused(self):
+        class Clock:
+            value = 10.0
+            def __call__(self): return self.value
+
+        clock = Clock()
+        transport = self.offline_transport()
+        # The offline transport consumes simulated time inside the open call.
+        original_open = transport.open
+        def slow_open(request, timeout):
+            clock.value += 6
+            return original_open(request, timeout)
+        transport.open = slow_open
+        with tempfile.TemporaryDirectory() as root:
+            ledger = Ledger(Path(root) / 'budget.sqlite')
+            client = BudgetedSEC('hiwd company test ops@example.invalid', ledger,
+                                 transport=transport, clock=clock)
+            client.set_deadline(clock.value + 5)
+            late = client.get(DIRECTORY_URL)
+            self.assertEqual(late.status, 'task_deadline')
+            self.assertFalse(late.body)
+            calls = len(transport.calls)
+            with ledger.connection() as db:
+                spent = db.execute('SELECT requests FROM spend').fetchone()[0]
+            client.set_deadline(clock.value - 1)
+            self.assertEqual(client.get(DIRECTORY_URL).status, 'task_deadline')
+            self.assertEqual(len(transport.calls), calls)
+            with ledger.connection() as db:
+                self.assertEqual(db.execute('SELECT requests FROM spend').fetchone()[0], spent)
+            client.set_deadline(None)
+            fresh = client.get(DIRECTORY_URL)
+            self.assertEqual(fresh.status, 'ok')
+
+    def test_task_failure_clears_deadline_and_active_reservation(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            research = PublicResearch(root / 'sec.sqlite', root / 'budget.sqlite',
+                                      'hiwd company test ops@example.invalid', transport=self.offline_transport(),
+                                      clock=lambda: datetime.fromisoformat(STAMP), deadline_clock=lambda: 100.0)
+            research.ledger.reserve(cik=CIK, public=True)
+            try:
+                with patch('hiwd_company.discovery.Research.run', side_effect=RuntimeError('interrupted')):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                        research._run_budgeted(CIK, None)
+                self.assertIsNone(research.source.client.deadline)
+                self.assertFalse(research.ledger.active(CIK))
+            finally:
+                research.close()
+
+    def test_published_seed_isolated_across_release_replace_delete_and_rollback(self):
+        import copy
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            artifact_a = build()
+            apple_cik = '0000320193'
+            old_accession = '0000320193-24-000123'
+            current_accession = '0000320193-26-000026'
+            blob_a = json.dumps(artifact_a).encode()
+            artifact_path = root / 'publication.json'
+            artifact_path.write_bytes(blob_a)
+            env = {'HIWD_PUBLIC_DATA': str(root), 'HIWD_PUBLICATION': str(artifact_path),
+                   'HIWD_FLY_PROXY': '0', 'HIWD_PUBLIC_HOSTS': 'company.hiwd.com',
+                   'HIWD_PUBLIC_RESEARCH_ENABLED': '0'}
+            with patch.dict(os.environ, env):
+                app_a = create_app()
+                reader_a = app_a.reader
+            self.assertIn(old_accession, {row['accession'] for row in reader_a.store.reports(apple_cik)})
+            self.assertNotEqual(reader_a.store.read(apple_cik, current_accession)['document'].get('label'),
+                                'release B test variant')
+
+            # Same logical/version identity with a changed release payload must
+            # not conflict with the previous immutable seed; removed rows must
+            # not leak into this release's allowlist.
+            artifact_b = copy.deepcopy(artifact_a)
+            artifact_b['reports'] = [row for row in artifact_b['reports']
+                                     if row['document']['accession'] != old_accession]
+            target = next(row for row in artifact_b['reports']
+                          if row['document']['accession'] == current_accession)
+            target['document']['label'] = 'release B test variant'
+            blob_b = json.dumps(artifact_b).encode()
+            (root / 'published-legacy.sqlite').write_bytes(b'legacy release database')
+            artifact_path.write_bytes(blob_b)
+            with patch.dict(os.environ, env):
+                app_b = create_app()
+                reader_b = app_b.reader
+            b_reports = {row['accession']: row for row in reader_b.store.reports(apple_cik)}
+            self.assertNotIn(old_accession, b_reports)
+            self.assertEqual(reader_b.store.read(apple_cik, current_accession)['document']['label'],
+                             'release B test variant')
+            self.assertFalse((root / 'published-legacy.sqlite').exists())
+            self.assertFalse((root / 'published.sqlite.building').exists())
+
+            published_path = root / 'published.sqlite'
+            previous_bytes = published_path.read_bytes()
+            artifact_path.write_bytes(b'{not valid json')
+            with self.assertRaises(ValueError):
+                with patch.dict(os.environ, env):
+                    create_app()
+            self.assertEqual(published_path.read_bytes(), previous_bytes)
+
+            artifact_path.write_bytes(blob_a)
+            with patch.dict(os.environ, env):
+                app_a_again = create_app()
+                reader_a_again = app_a_again.reader
+            a_again = {row['accession']: row for row in reader_a_again.store.reports(apple_cik)}
+            self.assertIn(old_accession, a_again)
+            self.assertNotEqual(reader_a_again.store.read(apple_cik, current_accession)['document'].get('label'),
+                                'release B test variant')
+            self.assertEqual([p.name for p in root.glob('published*.sqlite')], ['published.sqlite'])
 
     def test_budget_exhaustion_and_denial_degrade_without_a_public_500(self):
         for denied_status in (403, 429):

@@ -31,6 +31,10 @@ class Deadline(BaseException):
     pass
 
 
+class RequestDeadlineExceeded(Exception):
+    pass
+
+
 class Ledger:
     def __init__(self, path, clock=lambda: datetime.now(timezone.utc), *, max_bytes=MAX_LEDGER_DB_BYTES):
         self.path, self.clock, self.max_bytes = Path(path), clock, max_bytes
@@ -138,27 +142,39 @@ class SECTransport(HTTPSHandler):
 
 
 class BudgetedSEC(SECClient):
-    def __init__(self, contact, ledger, *, transport=None, soft_fail=False):
+    def __init__(self, contact, ledger, *, transport=None, soft_fail=False, clock=monotonic):
         self.ledger = ledger
         self.deadline = None
         self.soft_fail = soft_fail
+        self.clock = clock
         transport = transport or build_opener(ProxyHandler({}), SECTransport(), NoRedirect())
 
         class ReservedOpener:
             def open(_self, request, timeout):
+                remaining = (self.deadline - self.clock()) if self.deadline is not None else None
+                if remaining is not None and remaining <= 0:
+                    raise RequestDeadlineExceeded
                 ledger.reserve()
-                return transport.open(request, timeout=min(12, timeout))
+                limit = min(12, timeout, remaining) if remaining is not None else min(12, timeout)
+                return transport.open(request, timeout=limit)
         super().__init__(contact, ReservedOpener())
 
     def set_deadline(self, deadline):
         self.deadline = deadline
 
     def get(self, url, expected='json'):
-        if self.deadline is not None and monotonic() >= self.deadline:
+        if self.deadline is not None and self.clock() >= self.deadline:
             from .sec import SourceResult
             return SourceResult('task_deadline')
         try:
-            return super().get(url, expected)
+            result = super().get(url, expected)
+            if self.deadline is not None and self.clock() >= self.deadline:
+                from .sec import SourceResult
+                return SourceResult('task_deadline')
+            return result
+        except RequestDeadlineExceeded:
+            from .sec import SourceResult
+            return SourceResult('task_deadline')
         except Paused as exc:
             if not self.soft_fail:
                 raise

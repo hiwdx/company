@@ -14,7 +14,7 @@ acquisition plan lists the latest three annual filings and latest four
 quarterly filings found in a rolling 1,100-day submissions window. It reports
 which accessions are already verified and which remain pending. Each user
 request selects at most one accession; already verified accessions are read
-from the shared store, so they do not trigger SEC requests. The 20-F entries
+from the shared store, so they do not trigger filing-content requests. The 20-F entries
 are identified, but automatic numeric extraction is not enabled for them.
 Foreign interim candidates from 6-K are listed for review and are not counted
 as interim reports until the official filing content establishes that role.
@@ -40,6 +40,15 @@ upstream requests and use a one-day backoff; ordinary source failures use a
 two-minute backoff. A stale result is labeled stale and includes the refresh
 failure. Retries during backoff do not make another upstream request.
 
+Reads and refreshes are distinct. `/api/reader` and `/api/reports` read already
+stored verified reports directly. A research submission with an explicit
+accession reuses that report when present. A submission without an accession
+is the controlled discovery refresh: a fresh six-hour research summary is
+reused, and an expired or missing summary may refresh official directory and
+filing metadata subject to the existing daily budgets and issuer cooldown.
+Finding new disclosures does not require re-fetching a known filing's
+financial facts or original document.
+
 One worker and a persistent process lock prevent duplicate cross-process
 research. A durable active-task reservation is released on restart; completed
 verified report versions are stored transactionally in a separate report
@@ -48,14 +57,24 @@ verified in that store returns `already_verified`. If writing the optional
 summary cache fails after a report commit, the verified report remains
 readable and appears in reports/default-reader queries.
 
-An individual task has a 240-second ceiling. Upstream requests have a 12-second
-timeout and are stopped before parser time is exhausted. Existing daily
+Each task has a 195-second SEC request-admission window. Requests start only
+while time remains; the HTTP timeout is capped at 12 seconds and by the
+remaining window. A response that returns after the deadline is discarded,
+and the client deadline is cleared in a `finally` block at task exit. The
+parser subprocess has its own 25-second hard timeout. Python's HTTP socket
+timeout is an inactivity timeout, not a strict total wall-clock limit for a
+slow-trickling response; this implementation therefore does not claim a hard
+end-to-end 240-second ceiling. An interrupted task reservation is recovered
+on restart, and only transactionally committed verified reports survive.
+Existing daily
 budgets remain unchanged: at most three research tasks and sixteen official
 SEC requests. The normal per-issuer cooldown is 30 minutes after an attempt
 and six hours after a verified result. No background market-wide crawl is
 performed.
 
-SQLite page limits and cache eviction bound the configured database files:
+SQLite `max_page_count` limits apply to each database's main file. The
+sidecar-inclusive byte counts below are observations; their sum is not a hard
+volume quota:
 
 | File | Limit |
 | --- | ---: |
@@ -64,14 +83,23 @@ SQLite page limits and cache eviction bound the configured database files:
 | Verified report store | 512 MiB |
 | Request ledger | 8 MiB |
 | Published reviewed seed | 64 MiB |
-| Combined configured database ceiling | 712 MiB |
+| Sum of the four main-file page caps | 712 MiB |
 
 The cache evicts older source bodies when its logical body budget is reached.
 When a cache write cannot fit, a valid live response can still be processed
 without caching. A report-store or ledger limit fails closed: no partial report
-is published and existing verified reports remain intact. The storage
-accounting method counts each SQLite database plus its WAL, shared-memory, and
-rollback-journal sidecars.
+is published and existing verified reports remain intact. The published seed
+database is rebuilt from the current release artifact into a capped staging
+database and atomically replaces the previous seed only after validation.
+This keeps A→B→A release rollback isolated; obsolete artifact-hash seed caches
+are removed under the startup lock to free space, while the stable current seed
+is preserved until replacement succeeds. The old and staging main files can
+coexist during a rebuild (up to another 64 MiB); a crash-left staging file is
+removed on the next start. WAL, journal and shared-memory sidecars,
+temporary SQLite files, and other `/data` files are outside the page caps. The
+internal storage measurement counts the current DB sidecars, staging family,
+and any legacy artifact files still present; it does not assert a hard total
+volume limit.
 
 ## Offline end-to-end evidence
 

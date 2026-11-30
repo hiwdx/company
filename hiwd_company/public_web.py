@@ -31,13 +31,16 @@ MAX_PUBLISHED_DB_BYTES = 64 * 1024 * 1024
 
 class PublicResearch(Research):
     """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
-    MAX_TASK_SECONDS = 240
-    def __init__(self, cache_path, budget_path, user_agent, *, transport=None, clock=None):
+    REQUEST_WINDOW_SECONDS = 195
+    def __init__(self, cache_path, budget_path, user_agent, *, transport=None, clock=None,
+                 deadline_clock=monotonic):
         self.budget_path = Path(budget_path)
+        self.deadline_clock = deadline_clock
         self.worker_lock = self.budget_path.with_name('research-worker.lock')
         self.ledger = Ledger(self.budget_path, **({'clock': clock} if clock else {}))
         self.recovered_ciks = self.ledger.recover_interrupted(self.worker_lock)
-        client = BudgetedSEC(user_agent, self.ledger, transport=transport, soft_fail=True)
+        client = BudgetedSEC(user_agent, self.ledger, transport=transport, soft_fail=True,
+                             clock=self.deadline_clock)
         super().__init__(cache_path, client=client, **({'clock': clock} if clock else {}),
                          cache_db_bytes=MAX_SOURCE_DB_BYTES, report_db_bytes=MAX_REPORT_DB_BYTES)
 
@@ -56,10 +59,9 @@ class PublicResearch(Research):
                         and report.get('status') in ('verified', 'document_only', 'unsupported', 'revision_pending', 'no_filing')
                         and self.clock() - datetime.fromisoformat(report['checked_at']) < RESULT_TTL):
                     return saved
-            if accession:
-                verified = self.store.read(cik, accession)
-            else:
-                verified = self.store.read(cik)
+            # An explicit accession is a read/reuse request. No accession is a
+            # controlled discovery refresh, even if older verified reports exist.
+            verified = self.store.read(cik, accession) if accession else None
             if verified and verified.get('schema_version') != 3:
                 return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
             if any(not task.done() for task in self.tasks.values()):
@@ -83,8 +85,11 @@ class PublicResearch(Research):
             with exclusive(self.worker_lock):
                 if not self.ledger.active(cik):
                     return {'status': 'failed', 'reason': 'interrupted_before_start'}
-                self.source.client.set_deadline(monotonic() + self.MAX_TASK_SECONDS - 45)
-                result = super().run(cik, accession)
+                self.source.client.set_deadline(self.deadline_clock() + self.REQUEST_WINDOW_SECONDS)
+                try:
+                    result = super().run(cik, accession)
+                finally:
+                    self.source.client.set_deadline(None)
                 if result.get('verification') in ('financials_verified', 'document_verified'):
                     self.ledger.succeeded(cik)
                 else:
@@ -166,7 +171,7 @@ class Reader:
         for data in catalogue['reports']:
             validate_dataset(data)
             doc = data['document']
-            store.put(data)
+            store.put(data, seed=True)
             key = (data['issuer']['cik'], doc['accession'], doc['original_sha256'])
             verified = store.read(*key)
             if verified != data:
@@ -275,12 +280,19 @@ class PublicWeb:
     def storage_usage(self):
         usage = self.research.storage_usage() if self.research else {}
         usage['published_seed_db_bytes'] = self.reader.store.storage_bytes()
+        release_dir = self.reader.store.path.parent
+        usage['published_seed_building_bytes'] = sum(
+            Path(str(release_dir / 'published.sqlite.building') + suffix).stat().st_size
+            for suffix in ('', '-wal', '-shm', '-journal')
+            if Path(str(release_dir / 'published.sqlite.building') + suffix).exists())
+        usage['legacy_release_db_bytes'] = sum(path.stat().st_size for path in release_dir.glob('published-*.sqlite*')
+                                               if path.is_file())
         usage['limits_bytes'] = {'source_cache_db': MAX_SOURCE_DB_BYTES,
                                  'verified_report_store': MAX_REPORT_DB_BYTES,
                                  'budget_db': MAX_LEDGER_DB_BYTES,
                                  **usage.get('limits_bytes', {}),
                                  'published_seed_db': MAX_PUBLISHED_DB_BYTES}
-        usage['configured_database_total_limit_bytes'] = sum(usage['limits_bytes'][key]
+        usage['configured_main_database_page_limits_sum_bytes'] = sum(usage['limits_bytes'][key]
             for key in ('source_cache_db', 'verified_report_store', 'budget_db', 'published_seed_db'))
         return usage
 
@@ -362,6 +374,53 @@ class PublicWeb:
         return send(status, data, cache=(status == 200 and not dynamic))
 
 
+def _remove_sqlite_family(path):
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        candidate = Path(str(path) + suffix)
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _release_reader(directory, blob, research=None):
+    """Build an exact release seed off to the side, then atomically replace it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    catalogue = json.loads(blob)
+    published = directory / 'published.sqlite'
+    building = directory / 'published.sqlite.building'
+    lock = directory / 'published-store.lock'
+    with exclusive(lock):
+        _remove_sqlite_family(building)
+        # These are disposable seed caches from the prior per-artifact naming
+        # scheme. The stable current seed remains intact until replacement.
+        for old in directory.glob('published-*.sqlite*'):
+            if old.is_file():
+                old.unlink()
+        try:
+            store = Store(building, max_bytes=MAX_PUBLISHED_DB_BYTES)
+            reader = Reader(catalogue, store, research)
+            # Refuse to publish a partial or mixed seed if the input artifact has
+            # duplicate/invalid logical report heads or a failed SQLite write.
+            for cik, reports in reader.reports.items():
+                persisted = {row['accession'] for row in store.reports(cik)}
+                if persisted != set(reports):
+                    raise ValueError('release seed does not match artifact allowlist')
+            with building.open('rb') as fp:
+                os.fsync(fp.fileno())
+            os.replace(building, published)
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            store.path = published
+        except BaseException:
+            _remove_sqlite_family(building)
+            raise
+    return reader
+
+
 def create_app():
     directory = Path(os.environ['HIWD_PUBLIC_DATA'])
     artifact = Path(os.environ['HIWD_PUBLICATION'])
@@ -379,8 +438,6 @@ def create_app():
     if not all(re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z0-9-]+|127\.0\.0\.1:\d{2,5}', h) for h in hosts):
         raise ValueError('invalid public host list')
     blob = artifact.read_bytes()
-    store = Store(directory / 'published.sqlite',
-                  max_bytes=MAX_PUBLISHED_DB_BYTES)
     research = None
     if sec_enabled == '1':
         user_agent = os.environ.get('SEC_USER_AGENT')
@@ -392,5 +449,5 @@ def create_app():
         ledger_dir = directory / 'maintenance'
         ledger_dir.mkdir(mode=0o700, exist_ok=True)
         research = PublicResearch(directory / 'sec-research.sqlite', ledger_dir / 'budget.sqlite', user_agent)
-    return PublicWeb(Reader(json.loads(blob), store, research), hosts,
+    return PublicWeb(_release_reader(directory, blob, research), hosts,
                      trust_fly_proxy=flags == '1', research=research)
