@@ -1,23 +1,24 @@
 # 东京 Fly.io 公开试运行验收
 
-2026-11-30（北京时间）。本方案回应 PM 的有条件通过意见。部署代码基线为 `f98f47154c8c8347493aff955733a17eade1d1fb`。这份方案列出取得 PO 明确批准后的执行顺序；当前没有创建 Fly 资源、运行部署、变更 DNS 或发起服务器 SEC 请求。公开测试仅面向已审核报告阅读。试运行仅使用获准公开的免费官方资料。 [Issue #13](https://github.com/hiwdx/company/issues/13) · [PM 审核](https://github.com/hiwdx/company/pull/14#pullrequestreview-6106693947) · [部署准备说明](public-alpha.md)
+2026-11-30（北京时间）。本方案沿用 PM 审查通过的东京验收范围，并按 PO 的单人项目流程调整审批和关停。试运行使用届时两套 GitHub CI 都通过且由 PO 确认的 `main` 完整 SHA。以下操作须取得 PO 对本次窗口的明确批准。当前没有创建 Fly 资源、运行部署、变更 DNS 或发起服务器 SEC 请求。公开测试仅面向已审核报告阅读。试运行仅使用获准公开的免费官方资料。 [Issue #13](https://github.com/hiwdx/company/issues/13) · [PM 审核](https://github.com/hiwdx/company/pull/14#pullrequestreview-6106693947) · [部署准备说明](public-alpha.md)
 
 ## 启动门槛与责任
 
 | 门槛 | 验收证据 |
 | --- | --- |
 | PO 另行授权 | 审批记录包含运行时间、独立 app 与 6PN、东京单机器、1 GB 内存、2 GB 卷、测试出口、花费上限和到期关停。首次使用 Fly 自带域名；正式域名和任何 SEC 联网分别审批。 |
-| 有效的 GitHub 部署门禁 | 预先检查实际 `public-alpha` environment 的 `required_reviewers`、`prevent_self_review=true`、管理员绕过关闭、只接受 `main`。独立审批人必须具备仓库权限且不同于发起人，实测该角色能看到待审批作业。独立审批人、GitHub 套餐支持或门禁规则有任何一项未能核实，均暂停。禁止使用手动 Fly 发布来替代门禁。 |
-| 独立应用和网络 | 匹配已批准 Fly 组织。只读确认目标 app 名可用，MBE 和其他现有 app 的网络、机器、卷和凭据不参与。只为 Company 设置短有效期的 app-scoped 部署令牌，放入 GitHub environment secret `FLY_PUBLIC_ALPHA_DEPLOY_TOKEN`。部署人与关停操作人分别验明权限。 |
+| PO 人工部署审批 | `public-alpha` GitHub 环境只接受 `main`，唯一必需审批人为仓库所有者（PO）。允许 PO 审批自己发起的运行，关闭管理员跳过保护规则。PO 在 **Review deployments** 确认本次运行的完整 SHA 和关停时间，再批准。工作流还检查两套主分支 CI 和本次审批记录。 |
+| 独立应用和网络 | 匹配已批准 Fly 组织。只读确认目标 app 名可用，MBE 和其他现有 app 的网络、机器、卷和凭据不参与。只为 Company 设置短有效期的 app-scoped 部署令牌，放入 GitHub environment secret `FLY_PUBLIC_ALPHA_DEPLOY_TOKEN`。PO 在试运行前核对本人已有的 Fly 管理员登录能访问该独立 app 控制面。 |
 | 账单 | 采用现有 PAYG 的毛成本。仅在 Fly 官方明确答复且控制台实际反映后，另列账单豁免影响。若答复仍待定，必须由 PO 指定是否接受毛成本。切换套餐、充值、预订均不属于试运行。 |
 | 逐项公开发布权利 | 核对清单里的每个 accession、文件 SHA、原文 URL、申报日期、核验日期和所展示字段。逐项保留证据链接和审阅结论。原始文件哈希只验证版本。授权不能确认的条目先移出发布产物并重新走 CI。首批 11 份为 AAPL、MSFT、NVDA、TSM 的 10 份有结构化财务数据的报告和 1 份仅原文与附件入口的 6-K；仅附获准的上交所主页文字链接。 |
-| 数据和部署开关 | 启用 `noindex, nofollow`。确认 `HIWD_SEC_MAINTENANCE=0`、无 SEC 联系凭据、无开放研究路由、镜像及卷内无未经许可的本地数据。准备关停命令、测试时段和接班人后才将 `HIWD_PUBLIC_DEPLOY_ENABLED` 改为 true。 |
+| 数据和部署开关 | 启用 `noindex, nofollow`。确认 `HIWD_SEC_MAINTENANCE=0`、无 SEC 联系凭据、无开放研究路由、镜像及卷内无未经许可的本地数据。确认 PO 可用时段、明确 UTC 截止时间并准备好关停命令后，才临时将仓库变量 `HIWD_PUBLIC_DEPLOY_ENABLED` 改为 true。窗口结束后恢复为 false。 |
 
-只读核查 GitHub 环境时可运行以下查询。此查询需要有权限的 GitHub 登录。规则之外，仍需用控制台确认独立审批人的账号、分支策略和禁止管理员绕过。
+本次 PR 合并并经 PO 授权配置后，在仓库 **Settings → Environments → public-alpha** 添加仓库所有者为唯一 **Required reviewer**，取消 **Prevent self-review** 和 **Allow administrators to bypass configured protection rules**，部署分支选择 **Selected branches and tags**，只添加 Branch `main`。可用已登录的 GitHub CLI 只读核查环境与分支，管理员绕过选项在设置页复核。
 
 ```sh
 gh api repos/hiwdx/company/environments/public-alpha --jq \
-  '{branch_policy: .deployment_branch_policy, rules: [.protection_rules[] | {type, prevent_self_review, reviewer_count: (.reviewers // [] | length)}]}'
+  '{branch_policy: .deployment_branch_policy, rules: [.protection_rules[] | {type, prevent_self_review, reviewers: [.reviewers[]?.reviewer.login]}]}'
+gh api repos/hiwdx/company/environments/public-alpha/deployment-branch-policies
 ```
 
 [GitHub 环境和审批](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) · [Fly 应用范围令牌](https://docs.fly.io/security/tokens) · [Fly 独立网络](https://docs.fly.io/networking/custom-private-networks) · [SEC 重用说明](https://www.sec.gov/about/webmaster-frequently-asked-questions)
@@ -37,9 +38,9 @@ flyctl volumes create company_public_data --app "$APP" --region nrt \
   --vm-cpu-kind shared --vm-cpus 1 --vm-memory 1024
 ```
 
-3. 仅在获批应用内生成短有效期部署令牌，例如 `flyctl tokens create deploy --app "$APP" --expiry 4h --name company-alpha-window`。操作人将令牌直接存入审批环境，不写入终端日志、命令记录、PR 或验收证据。开启批准变量后，只从 `main` 触发 **Public Alpha deployment (manual approval)**，输入完整审核 SHA，由另一位授权人确认待审批页面和准确提交后审批。已合并工作流会校验 SHA 和规则，并采用 `--ha=false --local-only`。避免远端 builder 及额外副本。
-4. 检查 `flyctl status --app "$APP"`、`flyctl machine list --app "$APP"`、`flyctl volumes list --app "$APP"`、`flyctl ips list --app "$APP"`。记录唯一机器和卷、东京区域、挂载目标、镜像 digest、健康检查与共享 IPv4 和标准 IPv6。仅允许 Fly 默认 HTTPS 主机及 80→443 跳转。独立 IPv4、额外公开端口、私网监听和独立定时任务都不在试运行配置内。只对审批后的 `https://hiwd-company-alpha.fly.dev/` 验收。
-5. 实测前关闭第三方 uptime 检查、自动脚本和定时流量。域名通过上线门槛后，另行提交 `company` DNS-only CNAME、TTL、证书验证记录和回滚方案。当前阶段不接入 Cloudflare 代理，也不改动主站 DNS。
+3. 仅在获批应用内生成短有效期部署令牌，例如 `flyctl tokens create deploy --app "$APP" --expiry 4h --name company-alpha-window`。操作人将令牌直接存入审批环境，不写入终端日志、命令记录、PR 或验收证据。开启批准变量后，只从 `main` 触发 **Public Alpha deployment (manual approval)**。输入完整审核 SHA 和 UTC 截止时间 `YYYY-MM-DDTHH:MM:SSZ`（北京时间减 8 小时）。PO 在 GitHub 核对这两项后点击 **Approve and deploy**。工作流同一运行须取得 PO 的实际审批记录才使用 Fly 令牌。每次重试重新发起并审批。部署采用 `--ha=false --local-only`。
+4. 检查 `flyctl status --app "$APP"`、`flyctl machine list --app "$APP"`、`flyctl volumes list --app "$APP"`、`flyctl ips list --app "$APP"`。记录唯一机器和卷、东京区域、挂载目标、镜像 digest、健康检查与共享 IPv4 和标准 IPv6。仅允许 Fly 默认 HTTPS 主机及 80→443 跳转。独立 IPv4、额外公开端口、私网监听和应用内定时任务都不在试运行配置内。只对审批后的 `https://hiwd-company-alpha.fly.dev/` 验收。
+5. 实测前关闭第三方 uptime 检查、自动脚本和定时流量。域名通过上线门槛后，另行提交 `company` DNS-only CNAME、TTL、证书验证记录和回滚方案。本阶段使用 Fly 入口，正式域名 DNS 仍待另行批准。全项目禁止 Cloudflare CDN，永久禁止购买金融数据和研报服务。
 
 [Fly 配置与自动停止](https://docs.fly.io/reference/configuration) · [Fly 卷与恢复](https://fly.io/volumes/) · [Fly 自定义域名](https://docs.fly.io/networking/custom-domain)
 
@@ -68,29 +69,27 @@ flyctl volumes create company_public_data --app "$APP" --region nrt \
 
 ### 到点关停或异常关停
 
-以下为批准窗口内仅操作独立 app 的关停预案。事前确定操作者、获准 app 名和唯一机器 ID。**只停机器而仍允许 Fly Proxy 唤醒不算关停完成。**
+GitHub 托管运行器在获批截止时间执行 `deployment/stop-fly-alpha.sh`。工作流在实际发布前要求剩余时间大于两分钟且不超过两小时，并为关停留出时间。部署尝试失败时立即执行关停。脚本仅对东京的 Company 单机阻断 Fly Proxy 路由、移除公开服务并停止机器，检查机器已停且没有公开服务。公开仓库使用标准托管运行器。PO 同时在自己手机设截止闹钟，并在关闭 Codex 会话后也能从 GitHub 和 Fly 核对结果。运行器失联、被强制取消或 Fly API 失败时，PO 按下列步骤接手。 [GitHub 计费](https://docs.github.com/en/billing/concepts/product-billing/github-actions) · [Fly Proxy 路由](https://docs.fly.io/machines/api/machines-resource#route-requests-away-from-or-back-to-a-machine)
 
-1. 先关闭 GitHub 的 `HIWD_PUBLIC_DEPLOY_ENABLED` 并取消排队中的该 app 部署作业。暂停健康监控和测试脚本。应用范围令牌按批准规则撤销或到期后移除；为应急关停保留独立授权的操作者会话。
-2. 用 `flyctl ips list --app "$APP"` 获取这个 app 的 IPv4/IPv6。只释放其中已确认属于 Company 的公开入口地址，随后再查列表确认。始终区分私网地址与公开地址。
+### PO 紧急关停
 
-```sh
-flyctl ips list --app "$APP"
-# 变量仅取上一条输出核实的此 app 公网地址，每次释放后复查。
-flyctl ips release --app "$APP" "$VERIFIED_PUBLIC_IP"
-flyctl ips list --app "$APP"
-```
+以下步骤由 PO 使用本人 GitHub 和 Fly 管理员登录执行，只作用于 Company。**只停机器而仍允许 Fly Proxy 唤醒不算关停完成。**
 
-3. 确认机器 ID 与批准记录匹配。通过官方 Machines API 的 `GET /v1/apps/{app_name}/machines/{machine_id}` 读取该机配置。把响应中的 `config` 对象保存到仅操作者可读的文件，保留卷、镜像和其他资源设置，仅把对象内的 `services` 设为 `[]` 后应用完整配置，用 `--skip-start`。已停机则不再启动；仍在运行时用 SIGTERM 停机。
+1. 在 GitHub 仓库 **Settings → Secrets and variables → Actions → Variables** 将 `HIWD_PUBLIC_DEPLOY_ENABLED` 改为 `false`，在 **Actions** 取消仍在等待或执行的 Company 发布。暂停外部监控和测试脚本。若仍有发布进程或需要立刻拦截，在 Fly 撤销本次短期部署令牌。PO 的紧急关停使用本人 Fly 登录。
+2. 用本人 Fly 登录，在审核版本的仓库目录运行下列命令（需 flyctl 和 jq）。若托管运行器已移除服务并停机，仍执行公网地址清理及外部核验。核实每个列出的公网地址属于 Company 再逐个释放，已无地址则直接运行关停脚本。
 
 ```sh
-flyctl machine update "$MACHINE_ID" --app "$APP" \
-  --machine-config "$NO_PUBLIC_SERVICES_JSON" --skip-start --skip-health-checks
-# 仅在只读状态显示仍在运行时执行。
-flyctl machine stop "$MACHINE_ID" --app "$APP" --signal SIGTERM --timeout 15
-flyctl machine status "$MACHINE_ID" --app "$APP"
+APP='hiwd-company-alpha'
+flyctl status --app "$APP"
+flyctl ips list --app "$APP"
+# 将 VERIFIED_PUBLIC_IP 设为上一条命令核实的该 app 公网地址。
+flyctl ips release --app "$APP" "${VERIFIED_PUBLIC_IP:?请先核对 Company 公网地址}"
+flyctl ips list --app "$APP"
+sh deployment/stop-fly-alpha.sh
 ```
 
-4. 从独立普通网络请求该 `.fly.dev` 的 HTTPS 和 HTTP，确认均不能读取应用且不会唤醒机器。再次查状态为 `stopped`，没有公开 IP/服务或正在执行的部署。任一检查失败就保持变更冻结，联系有权限的操作者关闭 Fly 入口并告知 PO。保留机器和卷，记录快照和停止态静态费用；任何销毁或再启动另行确认。
+3. 若脚本报错，在 Fly 命令行核实 Company 机器 ID、卷与控制台状态。先用 `flyctl machine cordon "$MACHINE_ID" --app "$APP"` 断开路由。用 `flyctl machine status "$MACHINE_ID" --app "$APP" --display-config` 保存至只有本人能读的临时文件，仅将 `services` 改为 `[]`。用 `flyctl machine update "$MACHINE_ID" --app "$APP" --machine-config "$NO_PUBLIC_SERVICES_JSON" --skip-start --skip-health-checks` 应用；仍在运行时执行 `flyctl machine stop "$MACHINE_ID" --app "$APP" --signal SIGTERM --timeout 15`。
+4. 从独立普通网络访问该 Fly 域名的 HTTPS 和 HTTP，确认均不能读取应用。复核 `flyctl machine list --app "$APP"` 仍显示 `stopped`，公开 IP 已清理，无剩余部署或待审批运行。移除 GitHub 环境的短期部署令牌并保留机器、卷和核验记录。若外部请求还能唤醒，继续保持部署冻结并处理 Fly 路由。记录快照和停止态静态费用，销毁或再启动须另行确认。
 
 首次试运行若无已验收镜像，执行关停并保留原卷等候修复审核。后续回滚仅在入口关闭期间使用记录的最后一个通过验收的镜像 digest，先复核发布权利和 SQLite 兼容性，经批准后再验证同卷读取及重新开放入口。
 
@@ -100,4 +99,4 @@ flyctl machine status "$MACHINE_ID" --app "$APP"
 
 - PR #14 合入 `f98f471`。两套 CI 在该 `main` 合并提交上真实运行，包括无外网容器匿名阅读、管理拒绝、Linux 解析隔离及同卷重启。 [Phase 0 CI](https://github.com/hiwdx/company/actions/runs/46350095347) · [阅读器 CI](https://github.com/hiwdx/company/actions/runs/46350095368)
 - Mac 本地使用 Python 3.12 通过全部 65 项阅读器回归及 11 项部署检查。余下 1 项需要 Linux 内核隔离，已在阅读器 CI 通过。Python、JavaScript 和 Shell 语法检查通过。
-- 本轮尚无 Fly 测试入口。服务器转发标头、跨地区和实机体验、真实冷启动、具体账单与 Fly 快照恢复均待上述授权后实测。GitHub environment 的只读查询返回 HTTP 403，实际审批人及门禁待在有权的仓库设置中核对。
+- 本轮尚无 Fly 测试入口。服务器转发标头、跨地区和实机体验、真实冷启动、具体账单与 Fly 快照恢复均待上述授权后实测。此前登录核对时该仓库尚无部署环境。单人审批配置及 Fly 实际执行需在本方案审核后另行验证。
