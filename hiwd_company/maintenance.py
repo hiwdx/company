@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
 from getpass import getpass
+import hashlib
 from http.client import HTTPSConnection
 from ipaddress import ip_address
 import os
@@ -45,6 +46,19 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS filings (cik TEXT PRIMARY KEY, next_at INT);
                 CREATE TABLE IF NOT EXISTS control (stop TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS public_active (cik TEXT PRIMARY KEY, started_at INT NOT NULL);
+                CREATE TABLE IF NOT EXISTS pilot_runs (
+                    run_id TEXT PRIMARY KEY, day TEXT NOT NULL, max_requests INT NOT NULL,
+                    requests INT NOT NULL DEFAULT 0, state TEXT NOT NULL, cik TEXT,
+                    started_at INT NOT NULL, finished_at INT
+                );
+                CREATE TABLE IF NOT EXISTS pilot_attempts (
+                    run_id TEXT NOT NULL, sequence INT NOT NULL, url TEXT NOT NULL,
+                    reserved_at INT NOT NULL, finished_at INT, status TEXT NOT NULL,
+                    http_status INT NOT NULL DEFAULT 0, mime TEXT NOT NULL DEFAULT '',
+                    bytes INT NOT NULL DEFAULT 0, sha256 TEXT, elapsed_ms INT,
+                    PRIMARY KEY(run_id, sequence),
+                    FOREIGN KEY(run_id) REFERENCES pilot_runs(run_id)
+                );
             """)
 
     @contextmanager
@@ -63,7 +77,72 @@ class Ledger:
         with self.connection() as db:
             db.execute('INSERT OR IGNORE INTO control VALUES(?)', (state,))
 
-    def reserve(self, *, cik=None, public=False):
+    def start_pilot(self, run_id, *, max_requests=5):
+        """Persist a one-shot run only when its full request allowance fits today's budget."""
+        if not run_id or len(run_id) > 80 or not run_id.replace('-', '').replace('_', '').isalnum():
+            raise ValueError('invalid_pilot_run_id')
+        if not isinstance(max_requests, int) or not 1 <= max_requests <= 5:
+            raise ValueError('invalid_pilot_request_limit')
+        now = self.clock()
+        day = now.astimezone(timezone.utc).date().isoformat()
+        stamp = int(now.timestamp())
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM control').fetchone():
+                raise Paused('upstream_stopped')
+            if db.execute('SELECT 1 FROM pilot_runs WHERE run_id=?', (run_id,)).fetchone():
+                raise Paused('pilot_already_started')
+            db.execute('INSERT OR IGNORE INTO spend(day) VALUES(?)', (day,))
+            tasks, requests = db.execute('SELECT tasks, requests FROM spend WHERE day=?', (day,)).fetchone()
+            if tasks >= TASKS_PER_DAY:
+                raise Paused('daily_task_budget')
+            if requests + max_requests > REQUESTS_PER_DAY:
+                raise Paused('pilot_request_budget_insufficient')
+            db.execute('INSERT INTO pilot_runs(run_id,day,max_requests,state,started_at) VALUES(?,?,?,?,?)',
+                       (run_id, day, max_requests, 'running', stamp))
+            db.execute('UPDATE spend SET tasks=tasks+1 WHERE day=?', (day,))
+
+    def set_pilot_issuer(self, run_id, cik):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute('UPDATE pilot_runs SET cik=? WHERE run_id=? AND state=? AND cik IS NULL',
+                                 (cik, run_id, 'running')).rowcount
+            if not changed:
+                raise Paused('pilot_issuer_already_set_or_stopped')
+
+    def pilot_state(self, run_id):
+        with self.connection() as db:
+            row = db.execute('SELECT run_id,day,max_requests,requests,state,cik,started_at,finished_at '
+                             'FROM pilot_runs WHERE run_id=?', (run_id,)).fetchone()
+            if not row:
+                return None
+            attempts = db.execute('SELECT sequence,url,reserved_at,finished_at,status,http_status,mime,bytes,sha256,elapsed_ms '
+                                  'FROM pilot_attempts WHERE run_id=? ORDER BY sequence', (run_id,)).fetchall()
+        names = ('run_id','day','max_requests','requests','state','cik','started_at','finished_at')
+        attempt_names = ('sequence','url','reserved_at','finished_at','status','http_status','mime','bytes','sha256','elapsed_ms')
+        return {**dict(zip(names, row)), 'attempts':[dict(zip(attempt_names, item)) for item in attempts]}
+
+    def finish_pilot(self, run_id, state):
+        if state not in ('awaiting_review', 'failed', 'interrupted'):
+            raise ValueError('invalid_pilot_state')
+        with self.connection() as db:
+            db.execute('UPDATE pilot_runs SET state=?,finished_at=? WHERE run_id=? AND state=?',
+                       (state, int(self.clock().timestamp()), run_id, 'running'))
+
+    def record_pilot_attempt(self, run_id, sequence, *, status, http_status=0, mime='', size=0,
+                             sha256=None, elapsed_ms=None):
+        now = int(self.clock().timestamp())
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('UPDATE pilot_attempts SET finished_at=?,status=?,http_status=?,mime=?,bytes=?,sha256=?,elapsed_ms=? '
+                       'WHERE run_id=? AND sequence=? AND status=?',
+                       (now, status, http_status, mime, size, sha256, elapsed_ms,
+                        run_id, sequence, 'reserved'))
+            if status != 'ok':
+                db.execute('UPDATE pilot_runs SET state=?,finished_at=? WHERE run_id=? AND state=?',
+                           ('failed', now, run_id, 'running'))
+
+    def reserve(self, *, cik=None, public=False, pilot_id=None, pilot_limit=5, request_url=None):
         now = self.clock()
         day = now.astimezone(timezone.utc).date().isoformat()
         stamp = int(now.timestamp())
@@ -76,8 +155,22 @@ class Ledger:
             if cik is None:
                 if requests >= REQUESTS_PER_DAY:
                     raise Paused('daily_request_budget')
+                if pilot_id:
+                    run = db.execute('SELECT requests,max_requests,state FROM pilot_runs WHERE run_id=?',
+                                     (pilot_id,)).fetchone()
+                    if not run or run[2] != 'running':
+                        raise Paused('pilot_not_running')
+                    if run[0] >= min(run[1], pilot_limit):
+                        raise Paused('pilot_request_budget')
+                    if not request_url:
+                        raise Paused('pilot_request_budget')
+                    sequence = run[0] + 1
+                    db.execute('UPDATE pilot_runs SET requests=? WHERE run_id=? AND state=?',
+                               (sequence, pilot_id, 'running'))
+                    db.execute('INSERT INTO pilot_attempts(run_id,sequence,url,reserved_at,status) VALUES(?,?,?,?,?)',
+                               (pilot_id, sequence, request_url, stamp, 'reserved'))
                 db.execute('UPDATE spend SET requests=requests+1 WHERE day=?', (day,))
-                return
+                return sequence if pilot_id else None
             if public:
                 active = db.execute('SELECT cik FROM public_active LIMIT 1').fetchone()
                 if active:
@@ -87,6 +180,8 @@ class Ledger:
                 raise Paused('same_issuer_already_checked_or_cooling_down')
             if tasks >= TASKS_PER_DAY or requests >= REQUESTS_PER_DAY:
                 raise Paused('daily_task_budget')
+            if pilot_id:
+                raise Paused('pilot_task_already_reserved')
             db.execute('UPDATE spend SET tasks=tasks+1 WHERE day=?', (day,))
             db.execute('INSERT OR REPLACE INTO filings VALUES(?,?)', (cik, stamp + 1800))
             if public:
@@ -142,11 +237,15 @@ class SECTransport(HTTPSHandler):
 
 
 class BudgetedSEC(SECClient):
-    def __init__(self, contact, ledger, *, transport=None, soft_fail=False, clock=monotonic):
+    def __init__(self, contact, ledger, *, transport=None, soft_fail=False, clock=monotonic,
+                 pilot_id=None, pilot_limit=5):
         self.ledger = ledger
         self.deadline = None
         self.soft_fail = soft_fail
         self.clock = clock
+        self.pilot_id = pilot_id
+        self.pilot_limit = pilot_limit
+        self._reservation = None
         transport = transport or build_opener(ProxyHandler({}), SECTransport(), NoRedirect())
 
         class ReservedOpener:
@@ -154,7 +253,8 @@ class BudgetedSEC(SECClient):
                 remaining = (self.deadline - self.clock()) if self.deadline is not None else None
                 if remaining is not None and remaining <= 0:
                     raise RequestDeadlineExceeded
-                ledger.reserve()
+                self._reservation = ledger.reserve(pilot_id=self.pilot_id, pilot_limit=self.pilot_limit,
+                                                   request_url=request.full_url if self.pilot_id else None)
                 limit = min(12, timeout, remaining) if remaining is not None else min(12, timeout)
                 return transport.open(request, timeout=limit)
         super().__init__(contact, ReservedOpener())
@@ -166,25 +266,44 @@ class BudgetedSEC(SECClient):
         if self.deadline is not None and self.clock() >= self.deadline:
             from .sec import SourceResult
             return SourceResult('task_deadline')
+        self._reservation = None
+        started = self.clock()
         try:
             result = super().get(url, expected)
             if self.deadline is not None and self.clock() >= self.deadline:
                 from .sec import SourceResult
-                return SourceResult('task_deadline')
+                result = SourceResult('task_deadline', http_status=result.http_status, mime=result.mime)
+            if self.pilot_id and self._reservation is not None:
+                self.ledger.record_pilot_attempt(
+                    self.pilot_id, self._reservation, status=result.status, http_status=result.http_status,
+                    mime=result.mime, size=result.response_bytes or len(result.body),
+                    sha256=hashlib.sha256(result.body).hexdigest() if result.body else None,
+                    elapsed_ms=max(0, int((self.clock() - started) * 1000)))
             return result
         except RequestDeadlineExceeded:
             from .sec import SourceResult
-            return SourceResult('task_deadline')
+            result = SourceResult('task_deadline')
+            self._record_pilot_failure(result, started)
+            return result
         except Paused as exc:
             if not self.soft_fail:
                 raise
             from .sec import SourceResult
-            return SourceResult(str(exc))
+            result = SourceResult(str(exc))
+            self._record_pilot_failure(result, started)
+            return result
         except sqlite3.Error:
             if not self.soft_fail:
                 raise
             from .sec import SourceResult
-            return SourceResult('storage_limit')
+            result = SourceResult('storage_limit')
+            self._record_pilot_failure(result, started)
+            return result
+
+    def _record_pilot_failure(self, result, started):
+        if self.pilot_id and self._reservation is not None:
+            self.ledger.record_pilot_attempt(self.pilot_id, self._reservation, status=result.status,
+                                             elapsed_ms=max(0, int((self.clock() - started) * 1000)))
 
     def record_status(self, status, mime, expected):
         state = super().record_status(status, mime, expected)
