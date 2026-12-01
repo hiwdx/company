@@ -11,6 +11,11 @@ on:
         required: false
         default: false
         type: boolean
+      sec_research_mode:
+        description: Approved SEC scope when research is enabled
+        type: choice
+        default: single
+        options: [single, continuous]
 permissions:
   contents: read
   actions: read
@@ -62,6 +67,8 @@ jobs:
     env:
       PUBLIC_SEC_RESEARCH: ${{ inputs.public_sec_research && '1' || '0' }}
       APPROVED_RESEARCH_WINDOW: ${{ vars.HIWD_PUBLIC_SEC_RESEARCH_WINDOW }}
+      APPROVED_RESEARCH_OPERATION: ${{ vars.HIWD_PUBLIC_SEC_RESEARCH_OPERATION }}
+      SEC_RESEARCH_MODE: ${{ inputs.sec_research_mode || 'single' }}
     steps:
       - name: Verify that the PO approved this run
         env:
@@ -85,19 +92,28 @@ jobs:
           test -n "$FLY_API_TOKEN"
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
           python deployment/check_release_resources.py /tmp/company-machines.json --research-mode either
-      - name: Validate the single authorized SEC research window
+      - name: Validate the approved SEC research scope
         if: inputs.public_sec_research
         run: |
           python - <<'PY' >> "$GITHUB_ENV"
           import json
           import os
-          from hiwd_company.public_window import PublicWindow
-          encoded = os.environ['APPROVED_RESEARCH_WINDOW']
-          window = PublicWindow.parse(encoded, os.environ['GITHUB_SHA'])
-          if window.seconds_left() <= 0:
-              raise SystemExit('Approved public research window has expired')
-          print('RESEARCH_WINDOW_JSON=' + json.dumps(json.loads(encoded), separators=(',', ':')))
-          print('RESEARCH_CIK=' + window.cik)
+          from hiwd_company.public_window import PublicOperation, PublicWindow
+          sha = os.environ['GITHUB_SHA']
+          mode = os.environ['SEC_RESEARCH_MODE']
+          if mode == 'single':
+              encoded = os.environ['APPROVED_RESEARCH_WINDOW']
+              window = PublicWindow.parse(encoded, sha)
+              if window.seconds_left() <= 0:
+                  raise SystemExit('Approved public research window has expired')
+              print('RESEARCH_WINDOW_JSON=' + json.dumps(json.loads(encoded), separators=(',', ':')))
+              print('RESEARCH_CIK=' + window.cik)
+          elif mode == 'continuous':
+              encoded = os.environ['APPROVED_RESEARCH_OPERATION']
+              PublicOperation.parse(encoded, sha)
+              print('RESEARCH_OPERATION_JSON=' + json.dumps(json.loads(encoded), separators=(',', ':')))
+          else:
+              raise SystemExit('Invalid SEC research mode')
           PY
       - name: Publish the approved release to the existing Machine
         id: publish
@@ -109,6 +125,8 @@ jobs:
           timeout --kill-after=10s 10m flyctl deploy --app hiwd-company-alpha --config fly.release.toml --ha=false --local-only \
             --env "HIWD_PUBLIC_RESEARCH_ENABLED=$PUBLIC_SEC_RESEARCH" \
             --env "HIWD_RELEASE_SHA=$GITHUB_SHA" \
+            --env "HIWD_PUBLIC_SEC_RESEARCH_MODE=$SEC_RESEARCH_MODE" \
+            --env "HIWD_PUBLIC_SEC_RESEARCH_OPERATION=${RESEARCH_OPERATION_JSON:-}" \
             --env "HIWD_PUBLIC_SEC_RESEARCH_WINDOW=${RESEARCH_WINDOW_JSON:-}"
       - name: Restore the standard shared public addresses
         env:
@@ -130,12 +148,12 @@ jobs:
           set -euo pipefail
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
           timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
-          python deployment/check_release_resources.py /tmp/company-machines.json --published --research-mode "$PUBLIC_SEC_RESEARCH"
+          python deployment/check_release_resources.py /tmp/company-machines.json --published --research-mode "$PUBLIC_SEC_RESEARCH" --research-authorization "$SEC_RESEARCH_MODE"
           # A failed prior release deliberately cordons the Machine. Restore proxy routing
           # only after confirming this is still the approved Machine and configuration.
           timeout 30s flyctl machine uncordon 891165dc674048 --app hiwd-company-alpha
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
-          python deployment/check_release_resources.py /tmp/company-machines.json --published --research-mode "$PUBLIC_SEC_RESEARCH"
+          python deployment/check_release_resources.py /tmp/company-machines.json --published --research-mode "$PUBLIC_SEC_RESEARCH" --research-authorization "$SEC_RESEARCH_MODE"
           python deployment/verify_public_release.py /tmp/company-ips.json --timeout 300 --interval 10
           expected=404
           if test "$PUBLIC_SEC_RESEARCH" = 1; then expected=200; fi

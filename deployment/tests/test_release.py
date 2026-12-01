@@ -94,6 +94,11 @@ class PublicReleaseTests(unittest.TestCase):
         inventory[0]['config']['env']['HIWD_PUBLIC_RESEARCH_ENABLED'] = '1'
         validate(inventory, research_mode='either')  # Preflight for a rollback to SEC-off.
         validate(inventory, published=True, research_mode='1')
+        validate(inventory, published=True, research_mode='1', research_authorization='single')
+        with self.assertRaisesRegex(ValueError, 'authorization mode'):
+            validate(inventory, published=True, research_mode='1', research_authorization='continuous')
+        inventory[0]['config']['env']['HIWD_PUBLIC_SEC_RESEARCH_MODE'] = 'continuous'
+        validate(inventory, published=True, research_mode='1', research_authorization='continuous')
         with self.assertRaisesRegex(ValueError, 'exact SEC'):
             validate(inventory, published=True, research_mode='either')
         inventory[0]['config']['env']['HIWD_SEC_MAINTENANCE'] = '1'

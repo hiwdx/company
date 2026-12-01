@@ -20,14 +20,14 @@ from .maintenance import BudgetedSEC, Ledger, Paused, exclusive
 from .market_navigation import search_market
 from .offline_directory import FILENAME as DIRECTORY_SNAPSHOT, load as load_directory_snapshot
 from .public_research_worker import run_public_task
-from .public_window import PublicWindow
+from .public_window import PUBLIC_TASK_SECONDS, PublicOperation, PublicWindow
 from .reader import read_model
 from .sec_storage import LOCK_NAME, shared_budget
 from .server import ASSETS
 from .store import Store, validate_dataset
 
 QUERY_KEYS = {'/api/search': {'q'}, '/api/navigation': {'issuer'}, '/api/reports': {'cik'},
-              '/api/reader': {'cik', 'accession', 'version', 'unit'}, '/api/research': {'cik'}}
+              '/api/reader': {'cik', 'accession', 'version', 'unit'}, '/api/research': {'cik', 'accession'}}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 MAX_PUBLISHED_DB_BYTES = 64 * 1024 * 1024
@@ -37,15 +37,21 @@ class PublicResearch(Research):
     """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
     REQUEST_WINDOW_SECONDS = 195
     def __init__(self, cache_path, budget_path, user_agent, *, transport=None, clock=None,
-                 deadline_clock=monotonic, directory_snapshot=None, worker_snapshot_path=None, public_window=None):
+                 deadline_clock=monotonic, directory_snapshot=None, worker_snapshot_path=None,
+                 public_window=None, operation=None):
         self.cache_path = cache_path
         self.budget_path = Path(budget_path)
         self.user_agent = user_agent
+        self.transport = transport
+        self.operation = operation
+        if operation and not directory_snapshot:
+            raise ValueError('continuous research requires the approved directory snapshot')
+        self.task_accession = None
         self.worker_snapshot_path = worker_snapshot_path
         self.deadline_clock = deadline_clock
         self.worker_lock = self.budget_path.with_name(LOCK_NAME)
         self.ledger = Ledger(self.budget_path, **({'clock': clock} if clock else {}))
-        self.recovered_ciks = self.ledger.recover_interrupted(self.worker_lock)
+        self.recovered_ciks = self.ledger.recover_interrupted(self.worker_lock, keep_cooldown=bool(operation))
         client = BudgetedSEC(user_agent, self.ledger, transport=transport, soft_fail=True,
                              clock=self.deadline_clock, public_window=public_window)
         super().__init__(cache_path, client=client, **({'clock': clock} if clock else {}),
@@ -56,16 +62,45 @@ class PublicResearch(Research):
         window = self.public_window
         if window:
             return self.ledger.window_reason(window, cik, window.accession)
+        if self.operation:
+            if cik not in self.directory_snapshot.catalogue:
+                return 'issuer_not_in_official_directory'
+            return self.ledger.research_reason(cik)
         return None
 
-    def status(self, cik):
+    def stored_report(self, cik, accession):
+        if not self.operation:
+            return super().stored_report(cik, accession)
+        seed = self.seed_store.read(cik, accession) if self.seed_store is not None else None
+        return seed or next((report for report in self.store.public_reports(cik)
+                             if report['document']['accession'] == accession), None)
+
+    def history(self, cik, saved=None):
+        if cik not in self.directory_snapshot.catalogue:
+            return []
+        saved = saved if saved is not None else self.cache.report(cik) or {}
+        targets = saved.get('acquisition_plan', {}).get('target_accessions', [])
+        return [row for row in saved.get('history', []) if row['accession'] in targets
+                and row['form'] in ('10-K', '10-Q') and not row['is_amendment']]
+
+    def status(self, cik, accession=None):
+        if self.operation:
+            if cik not in self.directory_snapshot.catalogue:
+                return {'status': 'blocked', 'reason': 'issuer_not_in_official_directory'}
+            if accession:
+                with self.lock:
+                    if cik in self.tasks and self.task_accession != accession and not self.tasks[cik].done():
+                        return {'status': 'busy'}
         if self.public_window:
             with self.lock:
                 current = self.tasks.get(cik)
             if current is None:
                 reason = self.availability(cik)
                 return {'status': 'blocked', 'reason': reason} if reason else {'status': 'not_requested'}
-        return super().status(cik)
+        result = super().status(cik)
+        if self.operation and result['status'] == 'not_requested' and (reason := self.availability(cik)):
+            return {'status': 'blocked', 'reason': reason}
+        return result
 
     def submit(self, cik, accession=None):
         if not CIK.fullmatch(cik):
@@ -78,13 +113,19 @@ class PublicResearch(Research):
                     return {'status': 'blocked', 'reason': reason}
             current = self.tasks.get(cik)
             if current is not None and not current.done():
-                return {'status': 'pending'}
+                return {'status': 'pending' if self.task_accession == accession else 'busy'}
             verified = self.stored_report(cik, accession) if accession else None
             if verified and verified.get('schema_version') != 3:
                 return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
             if self.directory_snapshot and cik not in self.directory_snapshot.catalogue:
                 return {'status': 'blocked', 'reason': 'issuer_not_in_official_directory'}
             saved = None if window else self.cache.report(cik)
+            if self.operation:
+                if accession and not any(row['accession'] == accession for row in self.history(cik, saved or {})):
+                    return {'status': 'blocked', 'reason': 'filing_outside_public_history'}
+                latest = (saved or {}).get('latest_accession')
+                if not accession and latest and self.is_fresh(saved) and self.stored_report(cik, latest):
+                    return {'status': 'already_verified', 'accession': latest, 'cik': cik}
             if not window and saved and self.is_fresh(saved):
                 target = accession or saved.get('latest_accession')
                 report = saved.get('report', {})
@@ -96,6 +137,8 @@ class PublicResearch(Research):
             # controlled discovery refresh, even if older verified reports exist.
             if any(not task.done() for task in self.tasks.values()):
                 return {'status': 'busy'}
+            if self.operation:
+                window = self.operation.task(cik, accession, self.ledger.clock())
             try:
                 self.ledger.reserve(cik=cik, public=True, public_window=window, accession=accession)
             except Paused as exc:
@@ -103,14 +146,16 @@ class PublicResearch(Research):
             except sqlite3.Error:
                 return {'status': 'blocked', 'reason': 'storage_limit', 'cached': saved}
             self.tasks.clear()
+            self.task_accession = accession
             try:
-                self.tasks[cik] = self.pool.submit(self._run_budgeted, cik, accession)
+                self.tasks[cik] = self.pool.submit(self._run_budgeted, cik, accession, window)
             except RuntimeError:
                 self.ledger.failed(cik)
                 return {'status': 'blocked', 'reason': 'maintenance_worker_busy', 'cached': saved}
         return {'status': 'pending'}
 
-    def _run_budgeted(self, cik, accession):
+    def _run_budgeted(self, cik, accession, window=None):
+        window = window or self.public_window
         try:
             with exclusive(self.worker_lock) as guard:
                 if not self.ledger.active(cik):
@@ -118,7 +163,21 @@ class PublicResearch(Research):
                 if self.worker_snapshot_path:
                     result = run_public_task(self.cache_path, self.budget_path, self.seed_store.path,
                                              self.worker_snapshot_path, self.directory_snapshot.receipt['sha256'],
-                                             self.user_agent, cik, accession, guard.fileno(), self.public_window)
+                                             self.user_agent, cik, accession, guard.fileno(), window)
+                elif self.operation:
+                    # The in-process transport is used by offline fixtures.
+                    client = BudgetedSEC(self.user_agent, self.ledger, transport=self.transport, soft_fail=True,
+                                         clock=self.deadline_clock, public_window=window)
+                    client.set_deadline(self.deadline_clock() + PUBLIC_TASK_SECONDS)
+                    research = Research(self.cache_path, client=client, clock=self.clock,
+                                        directory_snapshot=self.directory_snapshot, public_window=window,
+                                        cache_db_bytes=MAX_SOURCE_DB_BYTES, report_db_bytes=MAX_REPORT_DB_BYTES,
+                                        public_guard=lambda: self.ledger.window_admitted(window))
+                    research.seed_store = self.seed_store
+                    try:
+                        result = research.run(cik, accession, max_history_pages=1)
+                    finally:
+                        research.close()
                 else:
                     self.source.client.set_deadline(self.deadline_clock() + self.REQUEST_WINDOW_SECONDS)
                     try:
@@ -255,12 +314,13 @@ class Reader:
                 for candidate in official['candidates']:
                     cik = candidate['cik']
                     candidate['has_reviewed_snapshot'] = cik in published
-                    if getattr(self.research, 'public_window', None):
+                    window = getattr(self.research, 'public_window', None)
+                    if window or getattr(self.research, 'operation', None):
                         reason = self.research.availability(cik)
                         candidate['research_available'] = reason is None
                         candidate['research_reason'] = reason
                         if reason is None:
-                            candidate['research_accession'] = self.research.public_window.accession
+                            candidate['research_accession'] = window.accession if window else None
                 if official['candidates']:
                     official['status'] = 'ok'
                 return 200, official
@@ -305,9 +365,17 @@ class Reader:
         target_cik = cik or self.default
         if path == '/api/reports':
             rows = [Store.report_record(row) for row in self.readable_reports(target_cik).values()]
-            return 200, {'reports': sorted(rows, key=lambda row: (row.get('form') != '6-K',
-                                                                  row.get('report_end', ''),
-                                                                  row.get('published_on', '')), reverse=True)}
+            payload = {}
+            if getattr(self.research, 'operation', None):
+                reason = self.research.availability(target_cik)
+                known = {row['accession'] for row in rows}
+                history = self.research.history(target_cik)
+                rows += [{**row, 'label': row['report_end'], 'status': 'discovered'}
+                         for row in history if row['accession'] not in known]
+                payload.update(research_mode='continuous', research_reason=reason)
+            payload['reports'] = sorted(rows, key=lambda row: (row['form'] != '6-K', row['report_end'],
+                                                               row['published_on']), reverse=True)
+            return 200, payload
         data = self.read_report(target_cik, accession, version)
         if data is None:
             return 404, {'status': 'not_found'}
@@ -422,13 +490,16 @@ class PublicWeb:
             if self.research is None:
                 return send(404, {'status': 'not_found'})
             cik = dict(params).get('cik')
-            if cik is None or not CIK.fullmatch(cik):
+            accession = dict(params).get('accession')
+            if (cik is None or not CIK.fullmatch(cik)
+                    or (accession is not None and not ACCESSION.fullmatch(accession))):
                 return send(400, {'status': 'invalid_query'})
             window = getattr(self.research, 'public_window', None)
             if window and cik != window.cik:
                 return send(404, {'status': 'not_found'})
             try:
-                return send(200, self.research.status(cik))
+                result = self.research.status(cik, accession) if accession is not None else self.research.status(cik)
+                return send(200, result)
             except (sqlite3.Error, OSError):
                 return send(503, {'status': 'storage_limit'})
         dynamic = self.research is not None and path in ('/api/search', '/api/reports', '/api/reader')
@@ -518,12 +589,21 @@ def create_app():
             raise ValueError('SEC_USER_AGENT secret is required when public research is enabled')
         if flags != '1':
             raise ValueError('public SEC research requires the approved persistent Fly volume')
-        window = PublicWindow.parse(os.environ.get('HIWD_PUBLIC_SEC_RESEARCH_WINDOW', ''),
-                                    os.environ.get('HIWD_RELEASE_SHA'))
+        mode = os.environ.get('HIWD_PUBLIC_SEC_RESEARCH_MODE', 'single')
+        single = os.environ.get('HIWD_PUBLIC_SEC_RESEARCH_WINDOW', '')
+        continuous = os.environ.get('HIWD_PUBLIC_SEC_RESEARCH_OPERATION', '')
+        release = os.environ.get('HIWD_RELEASE_SHA')
+        if mode == 'single' and not continuous:
+            window, operation = PublicWindow.parse(single, release), None
+        elif mode == 'continuous' and not single:
+            window, operation = None, PublicOperation.parse(continuous, release)
+        else:
+            raise ValueError('invalid public SEC research mode')
         snapshot, error = offline_directory
-        if not error and window.cik in snapshot.catalogue:
+        if not error and (operation or window.cik in snapshot.catalogue):
             research = PublicResearch(cache_path, shared_budget(directory), user_agent,
-                                      directory_snapshot=snapshot, worker_snapshot_path=snapshot_path, public_window=window)
+                                      directory_snapshot=snapshot, worker_snapshot_path=snapshot_path,
+                                      public_window=window, operation=operation)
     reader = _release_reader(directory, blob, research)
     reader.public_store = Store(str(cache_path) + '.reports.sqlite', read_only=True)
     if research is None:

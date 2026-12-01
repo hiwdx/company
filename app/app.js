@@ -17,6 +17,7 @@ let section = sections.includes(location.hash.slice(1)) ? location.hash.slice(1)
 let cik = '', model = null, loadID = 0, searchID = 0;
 let navigationMode = false, currentIssuer = null, selectedTicker = null, researchInfo = null, reportList = [], lastAttempt = null;
 let publicResearchAllowed = false, publicResearchAccession = null;
+let continuousResearch = false, continuousReason = null;
 const sourceStatuses = {
   network_disabled: 'SEC 网络访问未开启', authorization_blocked: 'SEC 拒绝访问，本轮已停止',
   rate_limited: 'SEC 限流，本轮已停止', fetch_failed: 'SEC 请求失败',
@@ -25,6 +26,9 @@ const sourceStatuses = {
   source_validation_failed: 'SEC 目录资料未通过校验',
   daily_task_budget: '今日研究请求已达上限，请稍后再试。',
   daily_request_budget: 'SEC 请求预算已用完，本轮已停止。',
+  research_operator_stopped: '新的 SEC 研究已暂停，仍可阅读已核验财报。',
+  filing_outside_public_history: '这份报告不在当前可核验的历史范围内。',
+  public_research_no_longer_admitted: '本次核验已停止。',
   same_issuer_already_checked_or_cooling_down: '这家公司刚完成过核验，请稍后再试。',
   upstream_stopped: 'SEC 访问已暂停，等待人工检查。',
   maintenance_worker_busy: '研究队列繁忙，请稍后重试。',
@@ -200,6 +204,8 @@ function selectIssuer(issuer, accession, official = false, version = null) {
   $('search-results').hidden = true;
   publicResearchAllowed = published && official && issuer.research_available === true;
   publicResearchAccession = publicResearchAllowed ? issuer.research_accession : null;
+  continuousResearch = false;
+  $('research-action').textContent = '读取最新报告';
   $('research-state').textContent = published && official && !publicResearchAllowed
     ? (sourceStatuses[issuer.research_reason] || '该发行人暂不可按需研究。') : '';
   $('research-action').hidden = published ? !publicResearchAllowed : !official;
@@ -220,6 +226,7 @@ function selectNavigation(issuer) {
   cik = '';
   researchInfo = null;
   publicResearchAllowed = false;
+  continuousResearch = false;
   currentIssuer = null;
   selectedTicker = issuer.matched_tickers?.[0] || null;
   $('search-results').hidden = true;
@@ -344,17 +351,41 @@ function refreshReportOptions(reports, accession) {
   if (accession && reports.some(row => row.accession === accession)) select.value = accession;
 }
 
+function updateResearchAction() {
+  if (!continuousResearch) return;
+  const selected = reportList.find(report => report.accession === $('report').value);
+  publicResearchAccession = selected?.status === 'discovered' ? selected.accession : null;
+  publicResearchAllowed = !continuousReason;
+  const button = $('research-action');
+  button.hidden = false;
+  button.disabled = !publicResearchAllowed;
+  button.textContent = publicResearchAccession ? '核验所选报告' : '读取最新报告';
+  if (continuousReason) $('research-state').textContent =
+    sourceStatuses[continuousReason] || '该发行人暂不可按需研究。';
+  else if (publicResearchAccession) $('research-state').textContent = '这份报告已发现，财务数字尚待核验。';
+  else if ($('research-state').textContent === '这份报告已发现，财务数字尚待核验。')
+    $('research-state').textContent = '';
+}
+
+function applyReportPlan(list, accession) {
+  continuousResearch = published && list.research_mode === 'continuous';
+  continuousReason = list.research_reason;
+  refreshReportOptions(list.reports, accession);
+  updateResearchAction();
+}
+
 async function loadReports(accession, version) {
   const id = beginLoad();
   try {
     const list = await request('/api/reports', {cik});
     if (id !== loadID) return;
-    refreshReportOptions(list.reports, accession);
+    applyReportPlan(list, accession);
     if (!list.reports.length) throw Error('not_found');
     const data = await request('/api/reader', {cik, unit: $('unit').value,
       ...(accession ? {accession, ...(version ? {version} : {})} : {})});
     if (id !== loadID) return;
     $('report').value = data.document.accession;
+    updateResearchAction();
     render(data);
   } catch (error) {
     if (id === loadID) displayError(error);
@@ -378,7 +409,8 @@ async function waitForResearch(cikValue, accession, id) {
   let result = await request('/api/research', {}, {cik: cikValue, ...(accession ? {accession} : {})});
   for (let checks = 0; result.status === 'pending' && checks < 65 && id === loadID; checks++) {
     await new Promise(resolve => setTimeout(resolve, 2000));
-    if (id === loadID) result = await request('/api/research', {cik: cikValue});
+    if (id === loadID) result = await request('/api/research', {cik: cikValue,
+      ...(published && continuousResearch && accession ? {accession} : {})});
   }
   return result;
 }
@@ -392,7 +424,7 @@ async function startResearch(accession) {
   try {
     let result = await waitForResearch(target, accession, id);
     if (id !== loadID) return;
-    if (published) {
+    if (published && !continuousResearch) {
       publicResearchAllowed = false;
       $('research-action').hidden = true;
     }
@@ -405,7 +437,7 @@ async function startResearch(accession) {
         researchInfo = result.cached;
         const list = await request('/api/reports', {cik: target});
         if (id !== loadID) return;
-        refreshReportOptions(list.reports, accession ?? researchInfo.latest_accession);
+        applyReportPlan(list, accession ?? researchInfo.latest_accession);
         renderAnnouncements();
       }
       const explanation = result.status === 'busy' ? '已有研究任务在运行，请稍后重试。' :
@@ -418,7 +450,7 @@ async function startResearch(accession) {
     const desired = accession || result.latest_accession;
     const list = await request('/api/reports', {cik: target});
     if (id !== loadID) return;
-    refreshReportOptions(list.reports, desired);
+    applyReportPlan(list, desired);
     renderAnnouncements();
     if (!desired || (desired === result.selected_accession &&
         ['evidence_rejected', 'revision_pending', 'source_unavailable'].includes(result.verification))) {
@@ -436,7 +468,7 @@ async function startResearch(accession) {
   } finally {
     if (id === loadID) {
       $('loading').hidden = true;
-      $('research-action').disabled = false;
+      $('research-action').disabled = continuousResearch && !!continuousReason;
     }
   }
 }
@@ -598,6 +630,10 @@ async function readSelected() {
     return !cik ? initialize() : published ? loadReports() : startResearch();
   const accession = $('report').value;
   const report = reportList.find(item => item.accession === accession);
+  if (published && continuousResearch) {
+    updateResearchAction();
+    if (report?.status === 'discovered') return;
+  }
   if (!published && report && ['discovered', 'revision_pending', 'needs_semantic_review'].includes(report.status))
     return startResearch(accession);
   const id = beginLoad();

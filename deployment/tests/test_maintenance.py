@@ -11,9 +11,10 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from hiwd_company import maintenance
 from hiwd_company.maintenance import REQUESTS_PER_DAY, TASKS_PER_DAY, BudgetedSEC, Ledger, Paused, connect_public, exclusive
 from hiwd_company.sec import DIRECTORY_URL
-from hiwd_company.public_window import PublicWindow
+from hiwd_company.public_window import PublicOperation, PublicWindow
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -90,6 +91,74 @@ class MaintenanceTests(unittest.TestCase):
                         {'expires_at': config['starts_at']}, {'cik': 'AMZN'}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 PublicWindow.parse(json.dumps({**config, **changes}), config['release_sha'])
+
+    def test_continuous_operation_binds_each_task_and_keeps_caps_across_restart(self):
+        config = {'authorization_id': 'po-continuous', 'release_sha': 'a' * 40, 'scope': 'sec_10k_10q'}
+        operation = PublicOperation.parse(json.dumps(config), config['release_sha'])
+        for change in ({'release_sha': 'b' * 40}, {'scope': 'all_forms'}, {'cik': '0001018724'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                PublicOperation.parse(json.dumps({**config, **change}), config['release_sha'])
+
+        def admit(task):
+            ledger = Ledger(self.ledger.path, lambda: self.now)
+            try:
+                ledger.reserve(cik=task.cik, accession=task.accession, public=True, public_window=task)
+                return task
+            except Paused as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [operation.task(cik, None, self.now) for cik in ('0001018724', '0000796343')]
+            admitted = list(pool.map(admit, tasks))
+        self.assertIn('maintenance_worker_busy', admitted)
+        task = next(item for item in tasks if item in admitted)
+        self.assertFalse(self.ledger.window_admitted(replace(task, operation_id='wrong-operation')))
+        for _ in range(4):
+            Ledger(self.ledger.path, lambda: self.now).reserve(public_window=task)
+        transport = Mock()
+        client = BudgetedSEC('hiwd company test ops@example.invalid', self.ledger, transport=transport,
+                             public_window=task, soft_fail=True)
+        self.assertEqual(client.get(DIRECTORY_URL).status, 'task_request_budget')
+        transport.open.assert_not_called()
+        resumed = Ledger(self.ledger.path, lambda: self.now)
+        self.assertEqual(resumed.recover_interrupted(self.root / 'lock', keep_cooldown=True), [task.cik])
+        self.assertEqual(resumed.research_reason(task.cik), 'same_issuer_already_checked_or_cooling_down')
+        self.assertFalse(resumed.window_admitted(task))
+        self.now += timedelta(days=1)
+        with resumed.connection() as db:
+            self.assertEqual(db.execute('SELECT tasks,requests FROM spend').fetchall(), [(1, 4)])
+            self.assertEqual(db.execute('SELECT task_id,operation_id FROM public_operation_tasks').fetchall(),
+                             [(task.authorization_id, operation.authorization_id)])
+        next_task = operation.task(task.cik, task.cik + '-26-000001', self.now)
+        self.assertEqual(admit(next_task), next_task)
+        self.assertNotEqual(task.authorization_id, next_task.authorization_id)
+
+    def test_operator_stop_blocks_live_egress_and_survives_restart(self):
+        operation = PublicOperation('po-continuous', 'a' * 40)
+        task = operation.task('0001018724', None, self.now)
+        self.ledger.reserve(cik=task.cik, public=True, public_window=task)
+        transport = Mock()
+        client = BudgetedSEC('hiwd company test ops@example.invalid', self.ledger, transport=transport,
+                             public_window=task, soft_fail=True)
+
+        def operator(*args):
+            with patch('sys.argv', ['maintenance', *args]), patch('pathlib.Path.is_mount', return_value=True), \
+                 patch('hiwd_company.maintenance.os.geteuid', return_value=0), \
+                 patch('hiwd_company.maintenance.os.setgroups'), patch('hiwd_company.maintenance.os.setgid'), \
+                 patch('hiwd_company.maintenance.os.setuid'), \
+                 patch('hiwd_company.maintenance.shared_budget', return_value=self.ledger.path):
+                self.assertEqual(maintenance.main(), 0)
+
+        operator('--stop-public-research')
+        self.assertEqual(client.get(DIRECTORY_URL).status, 'research_operator_stopped')
+        transport.open.assert_not_called()
+        restarted = Ledger(self.ledger.path, lambda: self.now)
+        self.assertEqual(restarted.research_reason('0000796343'), 'research_operator_stopped')
+        with restarted.connection() as db:
+            self.assertEqual(db.execute('SELECT tasks,requests FROM spend').fetchall(), [(1, 0)])
+        restarted.halt('rate_limited')
+        operator('--resume-public-research', 'issue-approval-123')
+        self.assertEqual(restarted.research_reason('0000796343'), 'upstream_stopped')
 
     def test_daily_caps_cooldowns_and_persistence(self):
         self.ledger.reserve(cik='0000320193')

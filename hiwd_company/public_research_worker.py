@@ -12,11 +12,11 @@ from .discovery import MAX_REPORT_DB_BYTES, MAX_SOURCE_DB_BYTES, Research, Sourc
 from .domain import ACCESSION
 from .maintenance import BudgetedSEC, Ledger, PUBLIC_WINDOW_REQUESTS
 from .offline_directory import load
-from .public_window import PublicWindow
+from .public_window import PUBLIC_TASK_SECONDS, PublicWindow
 from .sec_pilot import PilotFailure, _run_child
 from .store import Store
 
-WALL_SECONDS = 120
+WALL_SECONDS = PUBLIC_TASK_SECONDS
 UPSTREAM_REQUESTS = PUBLIC_WINDOW_REQUESTS
 
 
@@ -58,7 +58,8 @@ def run(task):
     # The parent independently stops the whole process group at the wall limit.
     client.set_deadline(monotonic() + WALL_SECONDS - 10)
     research = Research(task['cache'], client=client, cache_db_bytes=MAX_SOURCE_DB_BYTES,
-                        report_db_bytes=MAX_REPORT_DB_BYTES, directory_snapshot=snapshot, public_window=window)
+                        report_db_bytes=MAX_REPORT_DB_BYTES, directory_snapshot=snapshot, public_window=window,
+                        public_guard=lambda: ledger.window_admitted(window))
     # Read the same published evidence that the public reader uses.
     research.seed_store = Store(task['published'], read_only=True)
     try:

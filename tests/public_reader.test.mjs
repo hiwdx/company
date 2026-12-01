@@ -19,6 +19,7 @@ function reader() {
     unit: {value: 'millions'},
     retry: {},
     'research-action': {},
+    'research-state': {},
     loading: {},
   };
   for (const [id, elt] of Object.entries(elements)) {
@@ -26,6 +27,8 @@ function reader() {
   }
   const sandbox = {
     published: true, cik, loadID: 1, navigationMode: false,
+    continuousResearch: false, continuousReason: null,
+    sourceStatuses: {research_operator_stopped: '研究已暂停'},
     initial: new URLSearchParams({cik, report: accession, version}),
     reportList: [{accession, sha256: version}],
     researchInfo: {report: {status: 'retryable_failure'}},
@@ -33,7 +36,7 @@ function reader() {
     beginLoad: () => 1,
     displayError: error => { throw error; },
     loadReports: () => calls.push(['read-list']),
-    startResearch: () => calls.push(['post']),
+    startResearch: () => calls.push(['post', sandbox.publicResearchAccession]),
     request: (path, params) => {
       calls.push([path, {...params}]);
       return {issuer: {cik}};
@@ -41,7 +44,8 @@ function reader() {
     render: () => {},
     selectIssuer: (issuer, report, official, hash) => calls.push(['selected', issuer.cik, report, official, hash]),
   };
-  runInNewContext(handlers, sandbox);
+  runInNewContext(source.slice(source.indexOf('function updateResearchAction('),
+                               source.indexOf('function applyReportPlan(')) + handlers, sandbox);
   return {calls, events, elements, sandbox};
 }
 
@@ -68,5 +72,23 @@ test('public unit changes and retries only read data; only the report button sub
     ['/api/reader', {cik, accession, version, unit: 'millions'}],
   ]);
   events['research-action:click']();
-  assert.deepEqual(calls.at(-1), ['post']);
+  assert.deepEqual(calls.at(-1), ['post', undefined]);
+});
+
+test('a discovered report stays read-only until the existing research button is pressed', async () => {
+  const {calls, elements, events, sandbox} = reader();
+  sandbox.continuousResearch = true;
+  sandbox.reportList = [{accession, status: 'discovered'}];
+  elements.report.disabled = false;
+  await events['report:change']();
+  await events['unit:change']();
+  await events['retry:click']();
+  assert.deepEqual(calls, []);
+  assert.equal(elements['research-action'].textContent, '核验所选报告');
+  events['research-action:click']();
+  assert.deepEqual(calls, [['post', accession]]);
+  sandbox.continuousReason = 'research_operator_stopped';
+  await events['report:change']();
+  assert.equal(elements['research-action'].disabled, true);
+  assert.equal(elements['research-state'].textContent, '研究已暂停');
 });

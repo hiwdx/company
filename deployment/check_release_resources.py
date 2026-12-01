@@ -9,7 +9,7 @@ VOLUME = 'vol_40oyy26ggn7zlon4'
 HOSTS = {'company.hiwd.com', 'hiwd-company-alpha.fly.dev'}
 
 
-def validate(inventory, published=False, research_mode='0'):
+def validate(inventory, published=False, research_mode='0', research_authorization=None):
     def require(ok, message):
         if not ok:
             raise ValueError(message)
@@ -32,6 +32,9 @@ def validate(inventory, published=False, research_mode='0'):
     allowed_modes = {'0', '1'} if research_mode == 'either' else {research_mode}
     require(config['env'].get('HIWD_PUBLIC_RESEARCH_ENABLED', '0') in allowed_modes,
             'The public SEC research setting does not match the approved release')
+    if research_mode == '1' and research_authorization is not None:
+        require(config['env'].get('HIWD_PUBLIC_SEC_RESEARCH_MODE', 'single') == research_authorization,
+                'The SEC authorization mode does not match the approved release')
     if published:
         require(set(config['env'].get('HIWD_PUBLIC_HOSTS', '').split(',')) == HOSTS, 'Public hosts changed')
         services = config.get('services', [])
@@ -48,6 +51,8 @@ if __name__ == '__main__':
     parser.add_argument('inventory', type=Path)
     parser.add_argument('--published', action='store_true')
     parser.add_argument('--research-mode', choices=('0', '1', 'either'), default='0')
+    parser.add_argument('--research-authorization', choices=('single', 'continuous'))
     args = parser.parse_args()
-    validate(json.loads(args.inventory.read_text()), published=args.published, research_mode=args.research_mode)
+    validate(json.loads(args.inventory.read_text()), published=args.published, research_mode=args.research_mode,
+             research_authorization=args.research_authorization)
     print('Approved Company Machine, size and original encrypted volume verified.')
