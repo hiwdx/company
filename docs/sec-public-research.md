@@ -171,6 +171,26 @@ internal storage measurement counts the current DB sidecars, staging family,
 and any legacy artifact files still present; it does not assert a hard total
 volume limit.
 
+### Shared research state and rollback
+
+The production entrypoint prepares `/data/sec-shared/budget.sqlite` and
+`/data/sec-shared/research-worker.lock` before dropping to UID/GID 10001.
+Public research and both operator research commands use that ledger and lock.
+`/data/maintenance` and its private pilot data remain root-only.
+
+On an existing volume, startup takes the old research locks, recovers any
+SQLite journal, checkpoints committed WAL pages and moves the entire ledger
+within the mounted volume. Daily spend, filing cooldowns, pilot attempts,
+consumed authorizations and the upstream stop move together. A root-only
+pointer at the old path supports operator readback of the same ledger. Startup
+refuses conflicting databases or a missing migrated ledger instead of choosing
+a copy or resetting the budget. If startup refuses, keep SEC disabled while
+inspecting the existing volume. Leave the ledger and stop state intact.
+
+To turn off research, use the reviewed image with SEC disabled. If rollback
+requires an older image, run it with SEC disabled and leave the compatibility
+pointer in place. Do not run research commands from that older image.
+
 ## Offline end-to-end evidence
 
 `PublicSECResearchE2ETests` exercises the actual `PublicResearch`, SEC client
@@ -181,6 +201,12 @@ it does not contact SEC. The tests cover an unconfigured issuer, verified
 report persistence, default report resolution after search, no repeat fetch
 for a verified accession, an interrupted task reservation, 403/429 backoff,
 stale-directory fallback, exhausted request budget, and bounded cache growth.
+
+The production-image CI also seeds the pre-fix root-only ledger layout with
+committed WAL records. With external networking disabled, it boots the
+production entrypoint, checks HTTP and private-directory permissions as UID
+10001, compares the entire ledger before and after migration, restarts with
+the existing stop still in place, then starts the same volume with SEC off.
 
 In an offline fixture measurement using the project SQLite stores, source
 cache, report store, published seed, and ledger occupied 208,896 bytes total

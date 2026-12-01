@@ -19,6 +19,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 from .catalog import CIK
 from .discovery import MAX_LEDGER_DB_BYTES, Research, SourceUnavailable
 from .sec import NoRedirect, SECClient
+from .sec_storage import DATA_ROOT, LOCK_NAME, shared_budget
 
 TASKS_PER_DAY, REQUESTS_PER_DAY = 3, 16
 PUBLIC_WINDOW_REQUESTS = 4
@@ -407,13 +408,14 @@ def main():
         print('maintenance_disabled')
         return 2
     os.umask(0o077)
-    directory = Path('/data/maintenance')
+    directory = DATA_ROOT / 'maintenance'
+    budget = shared_budget()
     directory.mkdir(mode=0o700, exist_ok=True)
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(120)
     try:
-        with exclusive(directory / 'worker.lock'):
-            ledger = Ledger(directory / 'budget.sqlite')
+        with exclusive(budget.with_name(LOCK_NAME)):
+            ledger = Ledger(budget)
             if ledger.stopped():
                 raise Paused('upstream_stopped')
             user_agent = getpass('Authorized SEC User-Agent: ')

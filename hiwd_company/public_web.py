@@ -22,6 +22,7 @@ from .offline_directory import FILENAME as DIRECTORY_SNAPSHOT, load as load_dire
 from .public_research_worker import run_public_task
 from .public_window import PublicWindow
 from .reader import read_model
+from .sec_storage import LOCK_NAME, shared_budget
 from .server import ASSETS
 from .store import Store, validate_dataset
 
@@ -42,7 +43,7 @@ class PublicResearch(Research):
         self.user_agent = user_agent
         self.worker_snapshot_path = worker_snapshot_path
         self.deadline_clock = deadline_clock
-        self.worker_lock = self.budget_path.with_name('research-worker.lock')
+        self.worker_lock = self.budget_path.with_name(LOCK_NAME)
         self.ledger = Ledger(self.budget_path, **({'clock': clock} if clock else {}))
         self.recovered_ciks = self.ledger.recover_interrupted(self.worker_lock)
         client = BudgetedSEC(user_agent, self.ledger, transport=transport, soft_fail=True,
@@ -521,9 +522,7 @@ def create_app():
                                     os.environ.get('HIWD_RELEASE_SHA'))
         snapshot, error = offline_directory
         if not error and window.cik in snapshot.catalogue:
-            ledger_dir = directory / 'maintenance'
-            ledger_dir.mkdir(mode=0o700, exist_ok=True)
-            research = PublicResearch(cache_path, ledger_dir / 'budget.sqlite', user_agent,
+            research = PublicResearch(cache_path, shared_budget(directory), user_agent,
                                       directory_snapshot=snapshot, worker_snapshot_path=snapshot_path, public_window=window)
     reader = _release_reader(directory, blob, research)
     reader.public_store = Store(str(cache_path) + '.reports.sqlite', read_only=True)
