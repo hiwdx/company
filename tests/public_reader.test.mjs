@@ -4,49 +4,108 @@ import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 const source = readFileSync(new URL('../app/app.js', import.meta.url), 'utf8');
-const start = source.indexOf('async function readSelected()');
-const end = source.lastIndexOf('initialize();');
-const handlers = source.slice(start, end);
+const functions = (first, next) => source.slice(source.indexOf(first), source.indexOf(next));
 const cik = '0001018724';
 const accession = '0001018724-26-000001';
 const version = 'a'.repeat(64);
+const historical = '0001018724-25-000001';
+const historicalVersion = 'b'.repeat(64);
+const origin = 'https://company.hiwd.com';
+const original = report => 'https://www.sec.gov/Archives/edgar/data/1018724/' +
+  report.replaceAll('-', '') + '/original.htm';
+
+function filing(report, hash, amount) {
+  const date = report === accession ? '2026-03-31' : '2025-03-31';
+  const evidence = {source_url: original(report), anchor: 'revenue', period_end: date};
+  return {
+    issuer: {cik, label: 'Amazon'},
+    document: {accession: report, original_sha256: hash, original_url: original(report),
+      form: '10-Q', report_end: date, published_on: date, reviewed_on: date},
+    dataset_kind: 'real_official_auto_verified',
+    acquisition_mode: 'sec_on_demand',
+    currency: 'USD',
+    unit: '百万美元',
+    accounting_label: 'US GAAP',
+    narrative: [],
+    segments: [],
+    rows: [{metric: 'revenue', label: '销售净额', current: evidence, current_display: amount, period_label: '单季'}],
+    claims: [{text: '以原文为准'}],
+    metric_outcomes: [],
+    sections: {announcements: {label: '披露'}, reporting: {label: '来源'}},
+  };
+}
 
 function reader() {
   const calls = [];
   const events = {};
-  const elements = {
-    report: {disabled: true, value: accession},
-    unit: {value: 'millions'},
-    retry: {},
-    'research-action': {},
-    'research-state': {},
-    loading: {},
-  };
-  for (const [id, elt] of Object.entries(elements)) {
-    elt.addEventListener = (event, handler) => { events[id + ':' + event] = handler; };
+  const elements = {};
+  function node(id = '') {
+    return {
+      hidden: id !== 'loading', disabled: false, children: [], options: [{}, {}], value: '', textContent: '',
+      replaceChildren(...items) { this.children = items; },
+      append(...items) { this.children.push(...items); },
+      addEventListener(event, handler) { events[id + ':' + event] = handler; },
+    };
   }
+  const $ = id => elements[id] ||= node(id);
+  $('report').value = accession;
+  $('report').disabled = true;
+  $('unit').value = 'millions';
+  const link = new URL(origin + '/?cik=' + cik + '&report=' + accession + '&version=' + version + '#financials');
+  const location = {href: link.href};
   const sandbox = {
-    published: true, cik, loadID: 1, navigationMode: false,
+    URL, location, $,
+    history: {replaceState: (_a, _b, url) => { location.href = url.href; }},
+    document: {querySelectorAll: () => []},
+    el: (tag, className, value) => Object.assign(node(), {tag, className, textContent: value ?? ''}),
+    published: true, cik, loadID: 1, navigationMode: false, model: null, lastAttempt: null,
+    section: 'financials', sections: ['overview', 'financials', 'announcements', 'reporting'], currentIssuer: {cik},
     continuousResearch: false, continuousReason: null,
+    currencyNames: {USD: '美元'}, factStatuses: {},
     sourceStatuses: {research_operator_stopped: '研究已暂停'},
-    initial: new URLSearchParams({cik, report: accession, version}),
+    initial: link.searchParams,
     reportList: [{accession, sha256: version}],
     researchInfo: {report: {status: 'retryable_failure'}},
-    $: id => elements[id],
-    beginLoad: () => 1,
-    displayError: error => { throw error; },
-    loadReports: () => calls.push(['read-list']),
+    displaySecurities: () => {},
     startResearch: () => calls.push(['post', sandbox.publicResearchAccession]),
     request: (path, params) => {
       calls.push([path, {...params}]);
-      return {issuer: {cik}};
+      return filing(accession, version, '111.11');
     },
-    render: () => {},
     selectIssuer: (issuer, report, official, hash) => calls.push(['selected', issuer.cik, report, official, hash]),
   };
-  runInNewContext(source.slice(source.indexOf('function updateResearchAction('),
-                               source.indexOf('function applyReportPlan(')) + handlers, sandbox);
-  return {calls, events, elements, sandbox};
+  runInNewContext([
+    functions('function sourceLink(', "\ndocument.querySelectorAll('[data-section]').forEach"),
+    functions('function beginLoad(', 'function displaySecurities('),
+    functions('function refreshReportOptions(', 'function researchSummary('),
+    functions('function appendNarrative(', 'async function readSelected('),
+    functions('async function readSelected(', '\ninitialize();'),
+  ].join('\n'), sandbox);
+  const loadReports = sandbox.loadReports;
+  sandbox.loadReports = () => calls.push(['read-list']);
+  return {calls, events, elements, sandbox, $, loadReports};
+}
+
+function assertPending(sandbox, $) {
+  assert.equal(sandbox.model, null);
+  assert.equal($('overview').hidden, true);
+  assert.equal($('financials').hidden, true);
+  assert.equal($('announcements').hidden, true);
+  assert.equal($('reporting').hidden, true);
+  assert.equal($('loading').hidden, true);
+  assert.equal($('error').hidden, false);
+  assert.match($('error-description').textContent, /尚未通过核验/);
+  assert.equal($('error-source').children[0].href, original(historical));
+  const url = new URL(sandbox.location.href);
+  assert.equal(url.searchParams.get('report'), historical);
+  assert.equal(url.searchParams.has('version'), false);
+}
+
+function seePendingInSelector(sandbox, $) {
+  sandbox.continuousResearch = true;
+  sandbox.reportList = [{accession, sha256: version},
+    {accession: historical, status: 'discovered', original_url: original(historical)}];
+  $('report').disabled = false;
 }
 
 test('public share link reads the exact accession and version without the research route', async () => {
@@ -60,10 +119,10 @@ test('public share link reads the exact accession and version without the resear
 });
 
 test('public unit changes and retries only read data; only the report button submits', async () => {
-  const {calls, events, elements} = reader();
+  const {calls, events, $} = reader();
   await events['unit:change']();
   await events['retry:click']();
-  elements.report.disabled = false;
+  $('report').disabled = false;
   await events['unit:change']();
   await events['report:change']();
   assert.deepEqual(calls, [
@@ -75,20 +134,120 @@ test('public unit changes and retries only read data; only the report button sub
   assert.deepEqual(calls.at(-1), ['post', undefined]);
 });
 
-test('a discovered report stays read-only until the existing research button is pressed', async () => {
-  const {calls, elements, events, sandbox} = reader();
-  sandbox.continuousResearch = true;
-  sandbox.reportList = [{accession, status: 'discovered'}];
-  elements.report.disabled = false;
+test('a pending historical selection hides the previous figures and links only its own original', async () => {
+  const {calls, events, sandbox, $} = reader();
+  seePendingInSelector(sandbox, $);
+  sandbox.render(filing(accession, version, '111.11'));
+  assert.equal($('financials').hidden, false);
+  assert.equal($('facts-table').children.length, 1);
+  assert.equal($('source-summary').children.find(item => item.tag === 'a').href, original(accession));
+  $('report').value = historical;
   await events['report:change']();
   await events['unit:change']();
   await events['retry:click']();
+  sandbox.showSection('announcements');
+  assertPending(sandbox, $);
   assert.deepEqual(calls, []);
-  assert.equal(elements['research-action'].textContent, '核验所选报告');
+  assert.equal($('research-action').textContent, '核验所选报告');
+
   events['research-action:click']();
-  assert.deepEqual(calls, [['post', accession]]);
+  assert.deepEqual(calls, [['post', historical]]);
   sandbox.continuousReason = 'research_operator_stopped';
   await events['report:change']();
-  assert.equal(elements['research-action'].disabled, true);
-  assert.equal(elements['research-state'].textContent, '研究已暂停');
+  assert.equal($('research-action').disabled, true);
+  assert.equal($('research-state').textContent, '研究已暂停');
+});
+
+test('late responses cannot render after a pending selection, and verified switches pin the selected version', async () => {
+  const {calls, events, sandbox, $} = reader();
+  seePendingInSelector(sandbox, $);
+  sandbox.render(filing(accession, version, '111.11'));
+  let deliverOld;
+  sandbox.request = (path, params) => {
+    calls.push([path, {...params}]);
+    return new Promise(resolve => { deliverOld = resolve; });
+  };
+  const oldRead = events['unit:change']();
+  $('report').value = historical;
+  await events['report:change']();
+  deliverOld(filing(accession, version, '111.11'));
+  await oldRead;
+  assertPending(sandbox, $);
+
+  sandbox.reportList[1] = {accession: historical, sha256: historicalVersion, status: 'financials_verified'};
+  sandbox.request = (path, params) => {
+    calls.push([path, {...params}]);
+    return filing(historical, historicalVersion, '22.22');
+  };
+  await events['report:change']();
+  assert.equal($('report').value, historical);
+  assert.equal($('financials').hidden, false);
+  assert.equal($('facts-table').children[0].children[1].textContent, '22.22');
+  assert.equal($('source-summary').children.find(item => item.tag === 'a').href, original(historical));
+  assert.equal(new URL(sandbox.location.href).searchParams.get('version'), historicalVersion);
+  assert.deepEqual(calls, [
+    ['/api/reader', {cik, accession, version, unit: 'millions'}],
+    ['/api/reader', {cik, accession: historical, version: historicalVersion, unit: 'millions'}],
+  ]);
+});
+
+test('a fallback link never copies the hash of an unrelated selected report', async () => {
+  const {events, sandbox, $} = reader();
+  seePendingInSelector(sandbox, $);
+  sandbox.researchInfo = {report: {last_verified: {accession: '0001018724-24-000001',
+    report_end: '2024-03-31', sha256: 'c'.repeat(64)}}};
+  sandbox.render(filing(accession, version, '111.11'));
+  $('report').value = historical;
+  await events['report:change']();
+  const fallback = new URL($('error-source').children[2].href);
+  assert.equal(fallback.searchParams.get('report'), '0001018724-24-000001');
+  assert.equal(fallback.searchParams.get('version'), 'c'.repeat(64));
+  delete sandbox.researchInfo.report.last_verified.sha256;
+  await events['retry:click']();
+  assert.equal(new URL($('error-source').children[2].href).searchParams.has('version'), false);
+});
+
+test('a response for the wrong accession or version cannot become the selected report', async () => {
+  const {events, sandbox, $} = reader();
+  seePendingInSelector(sandbox, $);
+  sandbox.render(filing(accession, version, '111.11'));
+  $('report').value = historical;
+  sandbox.reportList[1] = {accession: historical, sha256: historicalVersion, status: 'financials_verified'};
+  for (const incorrect of [filing(accession, historicalVersion, '111.11'),
+    filing(historical, version, '22.22')]) {
+    sandbox.request = () => incorrect;
+    await events['report:change']();
+    assert.equal(sandbox.model, null);
+    assert.equal($('financials').hidden, true);
+    assert.match($('error-description').textContent, /证据校验失败/);
+    const url = new URL(sandbox.location.href);
+    assert.equal(url.searchParams.get('report'), historical);
+    assert.equal(url.searchParams.get('version'), historicalVersion);
+  }
+});
+
+test('an unversioned pending link reopens the same original without substituting verified figures', async () => {
+  const {calls, loadReports, sandbox, $} = reader();
+  sandbox.cik = '';
+  sandbox.initial = new URLSearchParams({cik, report: historical});
+  sandbox.request = (path, params) => {
+    calls.push([path, {...params}]);
+    if (path === '/api/reader') throw Error('not_found');
+    if (path === '/api/research') return {cached: {issuer: {cik}}};
+    return {research_mode: 'continuous', reports: [{accession, sha256: version},
+      {accession: historical, status: 'discovered', original_url: original(historical)}]};
+  };
+  let opened;
+  sandbox.selectIssuer = (issuer, report, _official, hash) => {
+    sandbox.cik = issuer.cik;
+    opened = loadReports(report, hash);
+  };
+  await sandbox.initialize();
+  await opened;
+  assertPending(sandbox, $);
+  assert.deepEqual(calls, [
+    ['/api/reader', {cik, accession: historical}],
+    ['/api/research', {cik}],
+    ['/api/reports', {cik}],
+  ]);
 });
