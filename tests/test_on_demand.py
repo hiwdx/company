@@ -257,6 +257,7 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(reports['reports'][0]['accession'], ACC)
             self.assertEqual(research.availability(CIK), 'public_research_task_consumed')
+            self.assertEqual(research.submit(CIK, ACC)['reason'], 'public_research_task_consumed')
 
             # A valid, unapproved payload in the same database must stay private.
             private = next(row for row in build()['reports'] if row['issuer']['cik'] == '0000796343')
@@ -554,7 +555,8 @@ class PublicSECResearchE2ETests(unittest.TestCase):
                 conflicting_dynamic['document']['label'] = 'unapproved dynamic version'
                 for fact in conflicting_dynamic['facts']:
                     fact['original_sha256'] = dynamic_sha
-                research.store.put(conflicting_dynamic)
+                grant = PublicWindow('fixture-conflict', 'a' * 40, cik, accession, 1, 2)
+                research.store.put(conflicting_dynamic, public_window=grant)
 
                 local_store = Store(root / 'local-reader.sqlite')
                 for local_seed in artifact_a['reports']:

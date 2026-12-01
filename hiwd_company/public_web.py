@@ -71,13 +71,13 @@ class PublicResearch(Research):
             raise ValueError('invalid_cik')
         with self.lock:
             window = self.public_window
-            if window and not window.matches(cik, accession):
-                return {'status': 'blocked', 'reason': 'outside_public_research_scope'}
-            if window and not window.active_at(self.ledger.clock()):
-                return {'status': 'blocked', 'reason': 'public_research_window_closed'}
+            if window:
+                reason = self.ledger.window_reason(window, cik, accession)
+                if reason:
+                    return {'status': 'blocked', 'reason': reason}
             current = self.tasks.get(cik)
             if current is not None and not current.done():
-                return {'status': 'blocked', 'reason': 'public_research_task_consumed'} if window else {'status': 'pending'}
+                return {'status': 'pending'}
             verified = self.stored_report(cik, accession) if accession else None
             if verified and verified.get('schema_version') != 3:
                 return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
