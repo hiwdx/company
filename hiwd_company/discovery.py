@@ -229,7 +229,7 @@ class Source:
 
 class Research:
     def __init__(self, db, *, user_agent=None, client=None, clock=now, cache_db_bytes=MAX_SOURCE_DB_BYTES,
-                 report_db_bytes=None, directory_snapshot=None, public_window=None):
+                 report_db_bytes=None, directory_snapshot=None, public_window=None, public_guard=None):
         self.cache = Cache(db, max_db_bytes=cache_db_bytes, clock=clock)
         self.store = Store(str(db) + '.reports.sqlite', max_bytes=report_db_bytes)
         self.source = Source(self.cache, client or (SECClient(user_agent) if user_agent else None), clock)
@@ -240,6 +240,7 @@ class Research:
         self._catalog = None
         self.directory_snapshot = directory_snapshot
         self.public_window = public_window
+        self.public_guard = public_guard
         # The public release seed is a separately rebuilt, hash-pinned store.
         # It is overlaid at read time so a release rollback cannot leak rows
         # from a previous seed into the durable on-demand report database.
@@ -341,6 +342,9 @@ class Research:
             raise EvidenceError('issuer_not_in_official_directory')
         listed = catalog[cik]
         raw, index_receipt = self.source.fetch(f'{DATA}/submissions/CIK{cik}.json', stale=True)
+        operating = self.public_window and self.public_window.operation_id
+        if operating and index_receipt['cache'] == 'stale':
+            raise SourceUnavailable(index_receipt.get('refresh_status') or 'submissions_stale')
         index = json.loads(raw)
         if str(index.get('cik', '')).zfill(10) != cik:
             raise EvidenceError('submission_subject_mismatch')
@@ -359,6 +363,8 @@ class Research:
             try:
                 return json.loads(self.source.fetch(f'{DATA}/submissions/{name}', ttl=ORIGINAL_TTL)[0])
             except SourceUnavailable:
+                if operating:
+                    raise
                 return None
 
         window = collect_window(index, cik, cutoff.isoformat(), (cutoff - timedelta(days=HISTORY_DAYS - 1)).isoformat(),
@@ -373,6 +379,9 @@ class Research:
                            if item['accession'] == listed_latest['accession'] and item['status'] == 'financials_verified'), None)
             if not active and listed_latest.get('base_accession'):
                 selected_default = next(item for item in historical if item['accession'] == listed_latest['base_accession'])
+        if operating and (not selected_default or selected_default['is_amendment']
+                          or selected_default['form'] not in ('10-K', '10-Q')):
+            selected_default = next((row for row in historical if row['form'] in ('10-K', '10-Q')), None)
         result = {'status': 'complete', 'issuer': issuer, 'observed_at': index_receipt['observed_at'],
                   'source_cutoff': cutoff.isoformat(), 'history': historical, 'directory_date': observed_cutoff(directory_receipt).isoformat(),
                   'history_window': {key: value for key, value in window.items() if key != 'rows'},
@@ -393,7 +402,8 @@ class Research:
         interim = [row for row in historical if row['form'].removesuffix('/A') == '10-Q'
                    and not row['is_amendment']]
         foreign_interim = [row for row in window['rows'] if row['form'].removesuffix('/A') == '6-K']
-        target_rows = annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
+        supported_annual = [row for row in annual if row['form'] == '10-K'] if operating else annual
+        target_rows = supported_annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
         plan_accessions = [row['accession'] for row in target_rows]
         acquisition_plan = {
             'window_days': HISTORY_DAYS,
@@ -419,6 +429,8 @@ class Research:
         chosen = next((row for row in rows if row['accessionNumber'] == target), None)
         if accession and chosen is None:
             raise EvidenceError('filing_not_found_in_official_window')
+        if operating and accession and accession not in plan_accessions:
+            raise EvidenceError('filing_outside_public_history')
         if chosen:
             record = next(row for row in historical if row['accession'] == chosen['accessionNumber'])
             if not window['complete'] and not accession and chosen['filingDate'] < window['recent_from']:
@@ -462,6 +474,8 @@ class Research:
             result['receipts'].update(companyfacts=facts_receipt, original=original)
             payload = parse_in_worker(issuer, chosen, raw, facts, observed_at=original['observed_at'],
                                       companyfacts_sha256=facts_receipt['sha256'])
+            if self.public_guard and not self.public_guard():
+                raise SourceUnavailable('public_research_no_longer_admitted')
             if record['is_amendment']:
                 attempt.update(status='revision_pending', candidate=self.store.stage_revision(payload))
                 result['verification'] = 'revision_pending'

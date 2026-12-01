@@ -17,6 +17,7 @@ let section = sections.includes(location.hash.slice(1)) ? location.hash.slice(1)
 let cik = '', model = null, loadID = 0, searchID = 0;
 let navigationMode = false, currentIssuer = null, selectedTicker = null, researchInfo = null, reportList = [], lastAttempt = null;
 let publicResearchAllowed = false, publicResearchAccession = null;
+let continuousResearch = false, continuousReason = null;
 const sourceStatuses = {
   network_disabled: 'SEC 网络访问未开启', authorization_blocked: 'SEC 拒绝访问，本轮已停止',
   rate_limited: 'SEC 限流，本轮已停止', fetch_failed: 'SEC 请求失败',
@@ -25,6 +26,9 @@ const sourceStatuses = {
   source_validation_failed: 'SEC 目录资料未通过校验',
   daily_task_budget: '今日研究请求已达上限，请稍后再试。',
   daily_request_budget: 'SEC 请求预算已用完，本轮已停止。',
+  research_operator_stopped: '新的 SEC 研究已暂停，仍可阅读已核验财报。',
+  filing_outside_public_history: '这份报告不在当前可核验的历史范围内。',
+  public_research_no_longer_admitted: '本次核验已停止。',
   same_issuer_already_checked_or_cooling_down: '这家公司刚完成过核验，请稍后再试。',
   upstream_stopped: 'SEC 访问已暂停，等待人工检查。',
   maintenance_worker_busy: '研究队列繁忙，请稍后重试。',
@@ -65,27 +69,33 @@ function sourceLink(text, source, cikValue, accession) {
   return node;
 }
 
+function reportUrl(cikValue, accession, version) {
+  const url = new URL(location.href);
+  for (const key of ['issuer', 'security', 'report', 'version', 'proof']) url.searchParams.delete(key);
+  url.searchParams.set('cik', cikValue);
+  if (accession) {
+    url.searchParams.set('report', accession);
+    if (published && version) url.searchParams.set('version', version);
+  }
+  return url;
+}
+
 function showSection(next, focus = false) {
   section = sections.includes(next) ? next : 'overview';
+  const pending = lastAttempt?.message === 'report_not_verified';
   for (const name of sections) {
-    const available = model || (name === 'announcements' && researchInfo?.announcements)
-      || (name === 'reporting' && currentIssuer);
+    const available = model || (!pending && ($('loading').hidden || lastAttempt) &&
+      ((name === 'announcements' && researchInfo?.announcements) || (name === 'reporting' && currentIssuer)));
     $(name).hidden = !available || name !== section;
   }
-  $('error').hidden = !lastAttempt || !['overview', 'financials'].includes(section);
+  $('error').hidden = !lastAttempt || (!pending && !['overview', 'financials'].includes(section));
   for (const button of document.querySelectorAll('[data-section]')) {
     if (button.dataset.section === section) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  const url = new URL(location.href);
+  const url = model ? reportUrl(model.issuer.cik, model.document.accession, model.document.original_sha256)
+    : new URL(location.href);
   url.hash = section;
-  if (model) {
-    url.searchParams.delete('issuer');
-    url.searchParams.delete('security');
-    url.searchParams.set('cik', model.issuer.cik);
-    url.searchParams.set('report', model.document.accession);
-    if (published) url.searchParams.set('version', model.document.original_sha256);
-  }
   history.replaceState(null, '', url);
   if (focus && model) {
     const heading = $(section).querySelector('h2');
@@ -132,13 +142,18 @@ async function request(path, params, body = null) {
   }
 }
 
-function beginLoad() {
+function beginLoad(accession, version) {
   model = null;
   lastAttempt = null;
   $('error').hidden = true;
   $('error-source').replaceChildren();
   $('loading').hidden = false;
   for (const name of sections) $(name).hidden = true;
+  if (published && cik) {
+    $('snapshot-label').textContent = '正在核对报告';
+    $('provenance-mode').textContent = '正在核对报告来源。';
+    history.replaceState(null, '', reportUrl(cik, accession, version));
+  }
   return ++loadID;
 }
 
@@ -151,24 +166,29 @@ function displayError(error) {
     ...sourceStatuses,
   };
   lastAttempt = error;
+  const pending = error.message === 'report_not_verified';
+  $('error-title').textContent = pending ? '这份财报尚未核验' : '暂时无法读取这份财报';
   $('error-description').textContent = messages[error.message] || '读取财报失败，请重试。';
   $('snapshot-label').textContent = '财务数字待核验';
-  $('provenance-mode').textContent = '本次财报读取或核验未完成。';
+  $('provenance-mode').textContent = pending ? '已发现 SEC 申报，财务数字待核验。' : '本次财报读取或核验未完成。';
   const target = reportList.find(report => report.accession === $('report').value);
   if (target?.original_url) $('error-source').append(sourceLink('打开 SEC 官方原文', target, cik, target.accession));
   const fallback = researchInfo?.report?.last_verified;
   if (fallback && (fallback.accession !== target?.accession ||
       ['blocked','retryable_failure'].includes(researchInfo?.report?.status))) {
     const previous = el('a', '', '读取上次核验报告 · ' + fallback.report_end);
-    const url = new URL(location.href);
-    url.searchParams.set('cik', cik);
-    url.searchParams.set('report', fallback.accession);
+    const url = reportUrl(cik, fallback.accession, fallback.sha256);
     url.searchParams.set('proof', 'last');
     url.hash = 'financials';
     previous.href = url.href;
     $('error-source').append(' · ', previous);
   }
   showSection(section);
+}
+
+function showPendingReport() {
+  $('loading').hidden = true;
+  displayError(Error('report_not_verified'));
 }
 
 function displaySecurities(issuer) {
@@ -200,6 +220,8 @@ function selectIssuer(issuer, accession, official = false, version = null) {
   $('search-results').hidden = true;
   publicResearchAllowed = published && official && issuer.research_available === true;
   publicResearchAccession = publicResearchAllowed ? issuer.research_accession : null;
+  continuousResearch = false;
+  $('research-action').textContent = '读取最新报告';
   $('research-state').textContent = published && official && !publicResearchAllowed
     ? (sourceStatuses[issuer.research_reason] || '该发行人暂不可按需研究。') : '';
   $('research-action').hidden = published ? !publicResearchAllowed : !official;
@@ -220,6 +242,7 @@ function selectNavigation(issuer) {
   cik = '';
   researchInfo = null;
   publicResearchAllowed = false;
+  continuousResearch = false;
   currentIssuer = null;
   selectedTicker = issuer.matched_tickers?.[0] || null;
   $('search-results').hidden = true;
@@ -339,22 +362,57 @@ function refreshReportOptions(reports, accession) {
     option.value = entry.accession;
     return option;
   }));
-  if (!reports.length) select.append(el('option', '', '当前没有可选报告'));
+  if (accession && !reports.some(row => row.accession === accession)) {
+    const unavailable = el('option', '', '报告暂不可用 · ' + accession);
+    unavailable.value = accession;
+    select.append(unavailable);
+  } else if (!reports.length) select.append(el('option', '', '当前没有可选报告'));
   select.disabled = !reports.length;
-  if (accession && reports.some(row => row.accession === accession)) select.value = accession;
+  if (accession) select.value = accession;
+}
+
+function updateResearchAction() {
+  if (!continuousResearch) return;
+  const selected = reportList.find(report => report.accession === $('report').value);
+  publicResearchAccession = selected?.status === 'discovered' ? selected.accession : null;
+  publicResearchAllowed = !continuousReason;
+  const button = $('research-action');
+  button.hidden = false;
+  button.disabled = !publicResearchAllowed;
+  button.textContent = publicResearchAccession ? '核验所选报告' : '读取最新报告';
+  if (continuousReason) $('research-state').textContent =
+    sourceStatuses[continuousReason] || '该发行人暂不可按需研究。';
+  else if (publicResearchAccession) $('research-state').textContent = '这份报告已发现，财务数字尚待核验。';
+  else if ($('research-state').textContent === '这份报告已发现，财务数字尚待核验。')
+    $('research-state').textContent = '';
+}
+
+function applyReportPlan(list, accession) {
+  continuousResearch = published && list.research_mode === 'continuous';
+  continuousReason = list.research_reason;
+  refreshReportOptions(list.reports, accession);
+  updateResearchAction();
+}
+
+async function readReport(cikValue, accession, version) {
+  const data = await request('/api/reader', {cik: cikValue, unit: $('unit').value,
+    ...(accession ? {accession, ...(published && version ? {version} : {})} : {})});
+  if (data.issuer.cik !== cikValue || (accession && data.document.accession !== accession) ||
+      (published && accession && version && data.document.original_sha256 !== version)) throw Error('evidence_validation_failed');
+  return data;
 }
 
 async function loadReports(accession, version) {
-  const id = beginLoad();
+  const id = beginLoad(accession, version);
   try {
     const list = await request('/api/reports', {cik});
     if (id !== loadID) return;
-    refreshReportOptions(list.reports, accession);
+    applyReportPlan(list, accession);
     if (!list.reports.length) throw Error('not_found');
-    const data = await request('/api/reader', {cik, unit: $('unit').value,
-      ...(accession ? {accession, ...(version ? {version} : {})} : {})});
+    if (continuousResearch && !version && list.reports.some(row => row.accession === accession &&
+        row.status === 'discovered')) return showPendingReport();
+    const data = await readReport(cik, accession, version);
     if (id !== loadID) return;
-    $('report').value = data.document.accession;
     render(data);
   } catch (error) {
     if (id === loadID) displayError(error);
@@ -378,7 +436,8 @@ async function waitForResearch(cikValue, accession, id) {
   let result = await request('/api/research', {}, {cik: cikValue, ...(accession ? {accession} : {})});
   for (let checks = 0; result.status === 'pending' && checks < 65 && id === loadID; checks++) {
     await new Promise(resolve => setTimeout(resolve, 2000));
-    if (id === loadID) result = await request('/api/research', {cik: cikValue});
+    if (id === loadID) result = await request('/api/research', {cik: cikValue,
+      ...(published && continuousResearch && accession ? {accession} : {})});
   }
   return result;
 }
@@ -386,13 +445,13 @@ async function waitForResearch(cikValue, accession, id) {
 async function startResearch(accession) {
   if (published && !publicResearchAllowed) return;
   if (published) accession = publicResearchAccession;
-  const id = beginLoad(), target = cik;
+  const id = beginLoad(accession), target = cik;
   $('research-action').disabled = true;
   $('research-state').textContent = '正在核对 SEC 申报目录和原文…';
   try {
     let result = await waitForResearch(target, accession, id);
     if (id !== loadID) return;
-    if (published) {
+    if (published && !continuousResearch) {
       publicResearchAllowed = false;
       $('research-action').hidden = true;
     }
@@ -405,7 +464,7 @@ async function startResearch(accession) {
         researchInfo = result.cached;
         const list = await request('/api/reports', {cik: target});
         if (id !== loadID) return;
-        refreshReportOptions(list.reports, accession ?? researchInfo.latest_accession);
+        applyReportPlan(list, accession ?? researchInfo.latest_accession);
         renderAnnouncements();
       }
       const explanation = result.status === 'busy' ? '已有研究任务在运行，请稍后重试。' :
@@ -418,7 +477,7 @@ async function startResearch(accession) {
     const desired = accession || result.latest_accession;
     const list = await request('/api/reports', {cik: target});
     if (id !== loadID) return;
-    refreshReportOptions(list.reports, desired);
+    applyReportPlan(list, desired);
     renderAnnouncements();
     if (!desired || (desired === result.selected_accession &&
         ['evidence_rejected', 'revision_pending', 'source_unavailable'].includes(result.verification))) {
@@ -429,14 +488,14 @@ async function startResearch(accession) {
     }
     if (!result.fetched_accessions.includes(desired)) throw Error(result.verification === 'source_unavailable'
       ? (result.diagnostic || result.verification) : result.verification);
-    const data = await request('/api/reader', {cik: target, accession: desired, unit: $('unit').value});
+    const data = await readReport(target, desired);
     if (id === loadID) render(data);
   } catch (error) {
     if (id === loadID) displayError(error);
   } finally {
     if (id === loadID) {
       $('loading').hidden = true;
-      $('research-action').disabled = false;
+      $('research-action').disabled = continuousResearch && !!continuousReason;
     }
   }
 }
@@ -510,6 +569,8 @@ function render(data) {
   else $('announcement-state').textContent = data.sections.announcements.label;
   $('media-state').textContent = data.sections.reporting.label;
   renderRows(data, link);
+  $('report').value = doc.accession;
+  updateResearchAction();
   model = data;
   showSection(section);
 }
@@ -594,16 +655,23 @@ function renderAnnouncements() {
 }
 
 async function readSelected() {
+  const params = new URL(location.href).searchParams;
   if ($('report').disabled)
-    return !cik ? initialize() : published ? loadReports() : startResearch();
+    return !cik ? initialize() : published ? loadReports(params.get('report'), params.get('version')) : startResearch();
   const accession = $('report').value;
   const report = reportList.find(item => item.accession === accession);
   if (!published && report && ['discovered', 'revision_pending', 'needs_semantic_review'].includes(report.status))
     return startResearch(accession);
-  const id = beginLoad();
+  const pending = continuousResearch && report?.status === 'discovered';
+  const pinned = params.get('report') === accession ? params.get('version') : null;
+  const version = published && !pending ? pinned || report?.sha256 : null;
+  const id = beginLoad(accession, version);
+  if (continuousResearch) {
+    updateResearchAction();
+    if (pending) return showPendingReport();
+  }
   try {
-    const data = await request('/api/reader', {cik, accession, unit: $('unit').value,
-      ...(published && report?.sha256 ? {version: report.sha256} : {})});
+    const data = await readReport(cik, accession, version);
     if (id === loadID) render(data);
   } catch (error) {
     if (id === loadID) displayError(error);
@@ -648,8 +716,16 @@ async function initialize() {
     const report = initial.get('report'), version = published ? initial.get('version') : null;
     const params = initialCik ? {cik: initialCik,
       ...(published && report ? {accession: report, ...(version ? {version} : {})} : {})} : {};
-    const data = await request('/api/reader', params);
-    if (!cik && !navigationMode) selectIssuer(data.issuer, report, false, version);
+    let issuer;
+    try {
+      issuer = (await request('/api/reader', params)).issuer;
+    } catch (error) {
+      if (!published || !initialCik || !report || version || error.message !== 'not_found') throw error;
+      const saved = await request('/api/research', {cik: initialCik});
+      issuer = (saved.cached || saved).issuer;
+      if (issuer?.cik !== initialCik) throw error;
+    }
+    if (!cik && !navigationMode) selectIssuer(issuer, report, false, version);
   } catch (error) {
     if (cik || navigationMode) return;
     $('loading').hidden = true;

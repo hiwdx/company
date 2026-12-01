@@ -215,61 +215,74 @@ actual usage. Production SEC remains disabled, and this PR does not wake or
 inspect the production machine. An approved live test should measure database
 files and `/data` directly before and after the single request.
 
-## Production switch and activation boundary
+## Continuous public operation
 
-Both committed Fly configurations keep `HIWD_PUBLIC_RESEARCH_ENABLED=0`.
-The existing protected release workflow can override that setting for an
-explicitly approved main SHA and a single authorized window. It verifies the
-resulting mode after deployment.
-Cached issuer-directory search uses the installed verified snapshot in both
-modes.
-When network research is separately enabled, requests continue to use the
-existing shared cache, daily budget, request limit, issuer cooldown, task
-deduplication, failure backoff, storage caps, and automatic machine sleep.
+Committed Fly configs keep `HIWD_PUBLIC_RESEARCH_ENABLED=0`. The protected
+release workflow supports the original `single` window and a separate
+`continuous` mode. The [Amazon acceptance](https://github.com/hiwdx/company/pull/28#issuecomment-7315466860)
+records the real one-task validation. This continuous feature is verified
+offline until the PO approves its operating scope and release.
 
-No credentials are stored in GitHub. No paid services or Cloudflare services
-are introduced.
+The reader resolves existing approved reports locally. With continuous mode
+enabled, an explicit click can discover and verify the latest supported filing.
+The existing report selector also lists discovered filings within the most
+recent three 10-Ks and four actual 10-Qs from the observed official history.
+Selecting one shows that verification is pending. The existing research
+button requests that accession. Amendments need separate evidence review.
+A 6-K does not count as a 10-Q. An incomplete SEC history can yield fewer
+options. Discovery and verification fetch one selected filing per task.
 
-### Scope of the next PO approval
+A fresh cached latest filing and a verified explicit accession are reused
+without reserving a task or sending a request. An explicit refresh after the
+cache expires may check the latest filing. The durable issuer cooldown remains
+six hours after verification and thirty minutes after unsuccessful admission
+to research. Interrupted continuous tasks retain their cooldown after restart.
+The service keeps one task active with no queue, at most four SEC requests
+and 120 seconds per task, and three tasks and 16 requests per UTC day. It
+uses the installed directory snapshot for discovery.
 
-1. After PM review, have the PO approve one issuer, one target, a UTC start
-   and expiry, and the reviewed main SHA. The proposed issuer is Amazon
-   (`AMZN`, CIK `0001018724`). A null accession limits the request to the latest
-   filing selected by the periodic-report rules. An explicit accession limits
-   the request to that filing. Numeric verification supports 10-K and 10-Q.
-2. Authorize the SEC User-Agent contact for this window. Store
-   it in the existing app's protected configuration, never in report evidence,
-   release artifacts or source code. Preflight the installed directory, both
-   main CI checks, the shared ledger, projected cost and rollback access.
-   Set `HIWD_PUBLIC_SEC_RESEARCH_APPROVED_SHA` to the approved main SHA and
-   `HIWD_PUBLIC_SEC_RESEARCH_WINDOW` to a JSON object with these fields.
+### Enable after PO approval
 
-   | Field | Value |
-   | --- | --- |
-   | `authorization_id` | Unique PO approval reference |
-   | `release_sha` | Exact approved main commit (40 lowercase hex characters) |
-   | `cik` | `0001018724` for the proposed Amazon trial |
-   | `accession` | `null` for latest or the exact approved accession |
-   | `starts_at`, `expires_at` | Approved UTC timestamps in `YYYY-MM-DDTHH:MM:SSZ` format |
+After PM review and successful main CI, the PO approves the exact main SHA,
+the `sec_10k_10q` scope and a project SEC contact for continuous operation.
+Set the reviewed `HIWD_PUBLIC_SEC_RESEARCH_APPROVED_SHA` and
+`HIWD_PUBLIC_SEC_RESEARCH_OPERATION` to a JSON object with these fields.
 
-   Dispatch the existing release with that exact `reviewed_sha` and
-   `public_sec_research=true`, then use the existing `public-alpha` manual
-   approval. GitHub checks both main CI runs, the SHA and the PO review.
-   The maintenance switch stays off.
-3. In the approved window, start one new 10-K or 10-Q using the existing
-   report button. The first acceptance task gets up to four request attempts
-   and 120 seconds, cut short at the window expiry if earlier. SQLite records
-   the used authorization atomically with task admission. A restart or UTC
-   rollover cannot renew it. Each request rechecks expiry and the persistent
-   budget. Other issuers, a different accession and a second task are blocked.
-   Verify accession, periods, units and original anchors.
-   Open the same report again and confirm that the ledger shows zero additional
-   requests. Check a published seed report, an out-of-scope issuer and automatic
-   sleep on the same machine.
-4. Admission closes as soon as the single slot is used and at the UTC expiry
-   even if the slot is unused. On 403 or 429 the persistent stop blocks future
-   SEC requests after restart. The automatic limits apply before any manual
-   cleanup. Clear both release variables, restore `public_sec_research=false`
-   through the existing manual workflow, then revoke the temporary credential.
-   The directory, approved reports and budget ledger stay in place. Any broader
-   public rollout or change to this one-task policy needs separate PO approval.
+| Field | Value |
+| --- | --- |
+| `authorization_id` | Recorded approval reference for this release |
+| `release_sha` | Exact approved main SHA, 40 lowercase hex characters |
+| `scope` | `sec_10k_10q` |
+
+Provide the separately authorized `SEC_USER_AGENT` as an app secret.
+Dispatch the existing workflow with `public_sec_research=true`,
+`sec_research_mode=continuous` and the exact `reviewed_sha`. The existing
+`public-alpha` approval still applies. Each admitted public task receives a
+unique task ID tied to the release approval, issuer and target in the ledger.
+A report's immutable public approval binds that task to the verified bytes.
+Temporary pilot contact authorizations are separate.
+
+### Stop new research immediately
+
+Use the existing Fly operator access to the original Machine.
+
+```sh
+fly ssh console -a hiwd-company-alpha --machine 891165dc674048 \
+  -C 'python -m hiwd_company.maintenance --stop-public-research'
+```
+
+The command records the stop on the mounted ledger. It uses no SEC requests
+and needs no deploy or app restart. New admissions and later upstream
+requests consult this stop. An already transmitted request can finish. The
+worker rechecks admission before publishing new evidence. The original
+read-only reader and previously approved shares stay available. The stop
+survives restart and UTC rollover.
+
+After the PO records approval to resume, the operator can clear the manual
+stop with the same command path and
+`--resume-public-research <PO-approval-reference>`. This does not remove a
+persistent upstream 403 or 429 stop. Keep research closed while investigating
+an upstream denial. For a release rollback or withdrawal of operating scope,
+use `public_sec_research=false` in the approved workflow, remove the
+corresponding activation configuration and contact secret, and retain the
+volume and ledger.

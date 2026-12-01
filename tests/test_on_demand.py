@@ -31,7 +31,7 @@ from hiwd_company.publication import build
 from hiwd_company.maintenance import BudgetedSEC, Ledger
 from hiwd_company.offline_directory import Snapshot, export_snapshot, load
 from hiwd_company.public_research_worker import UPSTREAM_REQUESTS
-from hiwd_company.public_window import PublicWindow
+from hiwd_company.public_window import PublicOperation, PublicWindow
 
 CIK = '0000001001'
 ACC = '0000001001-26-000002'
@@ -147,7 +147,7 @@ class PublicSECResearchE2ETests(unittest.TestCase):
         result = b''.join(app(env, lambda line, _headers: status.append(int(line.split()[0]))))
         return status[0], json.loads(result) if result else None
 
-    def offline_transport(self, *, directory_status=200, ticker='ZZQQ', history_page_count=0):
+    def offline_transport(self, *, directory_status=200, ticker='ZZQQ', history_page_count=0, extra=None):
         issuer = {**ISSUER, 'name': 'Previously Unknown Inc', 'label': 'Previously Unknown Inc'}
         issuer['securities'] = [{'ticker': ticker, 'exchange': 'Nasdaq', 'type': 'SEC 挂牌证券'}]
         accession = ACC
@@ -182,6 +182,7 @@ class PublicSECResearchE2ETests(unittest.TestCase):
                    'filingDate': filing_date, 'reportDate': f'{year-1}-12-31',
                    'form': '10-K', 'primaryDocument': f'prior-{year}.htm'}
             payloads[f"https://data.sec.gov/submissions/{descriptor['name']}"] = json.dumps(arrays(row)).encode()
+        payloads.update(extra or {})
 
         class Response:
             status = 200
@@ -204,10 +205,126 @@ class PublicSECResearchE2ETests(unittest.TestCase):
                     raise HTTPError(url, self.directory_status, 'denied', {'Content-Type': 'text/html'}, None)
                 if url not in payloads:
                     raise AssertionError('unexpected SEC request: ' + url)
-                mime = 'text/html' if url == archive else 'application/json'
+                mime = 'text/html' if url.endswith('.htm') else 'application/json'
                 return Response(payloads[url], mime)
 
         return Transport()
+
+    def test_continuous_operation_admits_multiple_issuers_and_explicit_historical_reports(self):
+        prior = {**FILING, 'accessionNumber': f'{CIK}-25-000003', 'filingDate': '2025-11-09',
+                 'reportDate': '2025-09-30', 'primaryDocument': 'prior.htm'}
+        additional = [
+            (f'{CIK}-24-000001', '2024-11-27', '2024-09-30', '10-K'),
+            (f'{CIK}-23-000001', '2023-11-27', '2023-09-30', '10-K'),
+            (f'{CIK}-26-000010', '2026-08-10', '2026-06-30', '10-Q'),
+            (f'{CIK}-26-000009', '2026-05-10', '2026-03-31', '10-Q'),
+            (f'{CIK}-26-000008', '2026-02-10', '2025-12-31', '10-Q'),
+            (f'{CIK}-25-000007', '2025-08-10', '2025-06-30', '10-Q'),
+            (f'{CIK}-25-000006', '2025-05-10', '2025-03-31', '10-Q'),
+            (f'{CIK}-26-000007', '2026-09-10', '2026-08-31', '6-K'),
+            (f'{CIK}-25-000009', '2025-12-09', '2025-09-30', '10-K/A'),
+        ]
+        more = [{**FILING, 'accessionNumber': acc, 'filingDate': filed, 'reportDate': end,
+                 'form': form, 'primaryDocument': f'file-{index}.htm'}
+                for index, (acc, filed, end, form) in enumerate(additional)]
+        second_cik = '0000001002'
+        second = {**FILING, 'accessionNumber': f'{second_cik}-26-000002'}
+        raw = json.dumps(DIRECTORY).encode()
+        encoded_facts = companyfacts()
+        for units in encoded_facts['facts']['us-gaap'].values():
+            points = units['units']['USD']
+            older = {**points[0], 'filed': prior['filingDate'], 'end': prior['reportDate'],
+                     'accn': prior['accessionNumber']}
+            if 'start' in older:
+                older['start'] = '2024-10-01'
+            points.append(older)
+
+        def index(cik, ticker, filings):
+            return json.dumps({'cik': int(cik), 'name': 'Unknown reported issuer', 'tickers': [ticker],
+                               'sic': '5000', 'filings': {'recent': arrays(*filings), 'files': []}}).encode()
+
+        def original(cik, filing):
+            acc = filing['accessionNumber'].replace('-', '')
+            return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{filing['primaryDocument']}"
+
+        extra = {
+            f'https://data.sec.gov/submissions/CIK{CIK}.json': index(CIK, 'ZZQQ', [FILING, prior, *more]),
+            f'https://data.sec.gov/submissions/CIK{second_cik}.json': index(second_cik, 'ZWQQ', [second]),
+            f'https://data.sec.gov/api/xbrl/companyfacts/CIK{CIK}.json': json.dumps(encoded_facts).encode(),
+            f'https://data.sec.gov/api/xbrl/companyfacts/CIK{second_cik}.json':
+                json.dumps({**companyfacts(), 'cik': 1002}).replace(CIK, second_cik).encode(),
+            original(CIK, prior): financial_document().replace(START.encode(), b'2024-10-01')
+                .replace(END.encode(), prior['reportDate'].encode()),
+            original(second_cik, second): financial_document().replace(CIK.encode(), second_cik.encode()),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch('hiwd_company.sec.time.sleep'):
+            current = [datetime.fromisoformat(STAMP)]
+            clock = lambda: current[0]
+            root = Path(tmp)
+            receipt = {'url': DIRECTORY_URL, 'status': 'ok', 'http_status': 200, 'mime': 'application/json',
+                       'sha256': sha256(raw).hexdigest(), 'bytes': len(raw), 'observed_at': STAMP,
+                       'server_date': 'Fri, 27 Nov 2026 09:10:00 GMT'}
+            snapshot = Snapshot(raw, receipt, clock=clock)
+            transport = self.offline_transport(extra=extra)
+            operation = PublicOperation('reviewed-release', 'a' * 40)
+            research = PublicResearch(root / 'sec-research.sqlite', root / 'budget.sqlite',
+                                      'hiwd company test ops@example.invalid', transport=transport,
+                                      clock=clock, directory_snapshot=snapshot, operation=operation)
+            self.addCleanup(research.close)
+            artifact = build()
+            app = PublicWeb(Reader(artifact, Store(root / 'published.sqlite'), research),
+                            ('company.hiwd.com',), research=research)
+
+            def submit(cik, accession=None):
+                return self.response_app(app, '/api/research', method='POST',
+                                         body=json.dumps({'cik': cik, 'accession': accession}).encode())
+
+            prior_id = prior['accessionNumber']
+            self.assertEqual(submit(CIK, prior_id)[1]['reason'], 'filing_outside_public_history')
+            self.assertEqual(submit('0000009999')[1]['reason'], 'issuer_not_in_official_directory')
+            self.assertEqual(transport.calls, [])
+            self.assertEqual(submit(CIK), (202, {'status': 'pending'}))
+            self.assertEqual(research.tasks[CIK].result(timeout=10)['verification'], 'financials_verified')
+            listing = self.response_app(app, '/api/reports', query={'cik': CIK})[1]
+            self.assertEqual(listing['research_mode'], 'continuous')
+            self.assertEqual(sum(row['form'] == '10-K' for row in listing['reports']), 3)
+            self.assertEqual(sum(row['form'] == '10-Q' for row in listing['reports']), 4)
+            self.assertTrue(all(row['status'] == 'discovered' for row in listing['reports'] if row['accession'] != ACC))
+            self.assertEqual(submit(CIK)[1]['status'], 'already_verified')
+            self.assertEqual(submit(CIK, prior_id)[1]['reason'], 'same_issuer_already_checked_or_cooling_down')
+            self.assertEqual(len(transport.calls), 3)
+            self.assertEqual(submit(second_cik), (202, {'status': 'pending'}))
+            self.assertEqual(research.tasks[second_cik].result(timeout=10)['verification'], 'financials_verified')
+
+            current[0] += timedelta(hours=6)
+            self.assertEqual(submit(CIK, prior_id), (202, {'status': 'pending'}))
+            self.assertEqual(research.tasks[CIK].result(timeout=10)['verification'], 'financials_verified')
+            saved = self.response_app(app, '/api/reader', query={'cik': CIK, 'accession': prior_id})[1]
+            self.assertEqual(saved['document']['accession'], prior_id)
+            self.assertEqual(self.response_app(app, '/api/reader', query={'cik': CIK})[1]['document']['accession'], ACC)
+            self.assertEqual(submit(CIK, prior_id)[1]['status'], 'already_verified')
+            self.assertEqual(submit(CIK, more[0]['accessionNumber'])[1]['reason'], 'daily_task_budget')
+            self.assertNotIn(DIRECTORY_URL, transport.calls)
+            self.assertEqual(len(transport.calls), 9)
+            with research.ledger.connection() as db:
+                grants = db.execute('SELECT task_id FROM public_operation_tasks WHERE operation_id=?',
+                                    (operation.authorization_id,)).fetchall()
+                self.assertEqual(len(grants), 3)
+                self.assertEqual(db.execute('SELECT tasks,requests FROM spend').fetchone(), (3, 9))
+            with research.store.connect() as db:
+                published = db.execute('SELECT authorization_id FROM public_report_approvals').fetchall()
+            self.assertCountEqual(grants, published)
+            research.close()
+
+            artifact_path = root / 'artifact.json'
+            artifact_path.write_text(json.dumps(artifact))
+            with patch.dict(os.environ, {'HIWD_PUBLIC_DATA': str(root), 'HIWD_PUBLICATION': str(artifact_path),
+                                         'HIWD_FLY_PROXY': '0', 'HIWD_PUBLIC_HOSTS': 'company.hiwd.com',
+                                         'HIWD_PUBLIC_RESEARCH_ENABLED': '0'}):
+                off = create_app()
+                self.assertEqual(self.response_app(off, '/api/reader', query={
+                    'cik': CIK, 'accession': prior_id, 'version': saved['document']['original_sha256']}), (200, saved))
+                self.assertEqual(self.response_app(off, '/api/research', query={'cik': CIK})[0], 404)
 
     def test_real_public_research_pipeline_persists_and_resumes_without_sec_calls(self):
         with tempfile.TemporaryDirectory() as root, patch('hiwd_company.sec.time.sleep'):

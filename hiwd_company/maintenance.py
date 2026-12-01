@@ -9,6 +9,7 @@ from http.client import HTTPSConnection
 from ipaddress import ip_address
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import sqlite3
@@ -19,11 +20,12 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 from .catalog import CIK
 from .discovery import MAX_LEDGER_DB_BYTES, Research, SourceUnavailable
 from .sec import NoRedirect, SECClient
-from .sec_storage import DATA_ROOT, LOCK_NAME, shared_budget
+from .sec_storage import APP_GID, APP_UID, DATA_ROOT, LOCK_NAME, shared_budget
 
 TASKS_PER_DAY, REQUESTS_PER_DAY = 3, 16
 PUBLIC_WINDOW_REQUESTS = 4
 HOSTS = ('www.sec.gov', 'data.sec.gov')
+OPERATOR_STOP = 'operator_stop'
 
 
 class Paused(RuntimeError):
@@ -56,6 +58,9 @@ class Ledger:
                     authorization_id TEXT PRIMARY KEY, release_sha TEXT NOT NULL,
                     cik TEXT NOT NULL, accession TEXT, starts_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS public_operation_tasks (
+                    task_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL,
+                    FOREIGN KEY(task_id) REFERENCES consumed_public_windows(authorization_id));
                 CREATE TABLE IF NOT EXISTS pilot_runs (
                     run_id TEXT PRIMARY KEY, day TEXT NOT NULL, max_requests INT NOT NULL,
                     requests INT NOT NULL DEFAULT 0, state TEXT NOT NULL, cik TEXT,
@@ -86,6 +91,13 @@ class Ledger:
     def halt(self, state):
         with self.connection() as db:
             db.execute('INSERT OR IGNORE INTO control VALUES(?)', (state,))
+
+    @staticmethod
+    def stop_reason(db):
+        states = {row[0] for row in db.execute('SELECT stop FROM control')}
+        if states - {OPERATOR_STOP}:
+            return 'upstream_stopped'
+        return 'research_operator_stopped' if OPERATOR_STOP in states else None
 
     def start_pilot(self, run_id, *, max_requests=5):
         """Persist a one-shot run only when its full request allowance fits today's budget."""
@@ -165,11 +177,15 @@ class Ledger:
         grant = db.execute('SELECT authorization_id, release_sha, cik, accession, starts_at, expires_at, requests '
                            'FROM consumed_public_windows WHERE authorization_id=?',
                            (window.authorization_id,)).fetchone()
-        return grant if grant and grant[:6] == window.identity() else None
+        operation = db.execute('SELECT operation_id FROM public_operation_tasks WHERE task_id=?',
+                               (window.authorization_id,)).fetchone()
+        return grant if (grant and grant[:6] == window.identity()
+                         and (operation[0] if operation else None) == window.operation_id) else None
 
     def window_admitted(self, window):
         with self.connection() as db:
-            return self._window_admission(db, window) is not None
+            return (window.active_at(self.clock()) and not self.stop_reason(db)
+                    and self._window_admission(db, window) is not None)
 
     @staticmethod
     def _window_reason(db, window, now):
@@ -178,8 +194,24 @@ class Ledger:
         if db.execute('SELECT 1 FROM consumed_public_windows WHERE authorization_id=?',
                       (window.authorization_id,)).fetchone():
             return 'public_research_task_consumed'
-        if db.execute('SELECT 1 FROM control').fetchone():
-            return 'upstream_stopped'
+        return Ledger.stop_reason(db)
+
+    def research_reason(self, cik):
+        now = self.clock()
+        day = now.astimezone(timezone.utc).date().isoformat()
+        with self.connection() as db:
+            return self.stop_reason(db) or self._admission_reason(db, cik, day, int(now.timestamp()), public=True)
+
+    @staticmethod
+    def _admission_reason(db, cik, day, stamp, *, public):
+        if public and db.execute('SELECT 1 FROM public_active LIMIT 1').fetchone():
+            return 'maintenance_worker_busy'
+        spend = db.execute('SELECT tasks,requests FROM spend WHERE day=?', (day,)).fetchone()
+        if spend and (spend[0] >= TASKS_PER_DAY or spend[1] >= REQUESTS_PER_DAY):
+            return 'daily_task_budget'
+        previous = db.execute('SELECT next_at FROM filings WHERE cik=?', (cik,)).fetchone()
+        if previous and previous[0] > stamp:
+            return 'same_issuer_already_checked_or_cooling_down'
         return None
 
     def reserve(self, *, cik=None, public=False, pilot_id=None, pilot_limit=5, request_url=None,
@@ -189,8 +221,8 @@ class Ledger:
             now = self.clock()
             day = now.astimezone(timezone.utc).date().isoformat()
             stamp = int(now.timestamp())
-            if db.execute('SELECT 1 FROM control').fetchone():
-                raise Paused('upstream_stopped')
+            if reason := self.stop_reason(db):
+                raise Paused(reason)
             if public_window:
                 if not public_window.active_at(now):
                     raise Paused('public_research_window_closed')
@@ -209,8 +241,8 @@ class Ledger:
                     if reason:
                         raise Paused(reason)
             db.execute('INSERT OR IGNORE INTO spend(day) VALUES(?)', (day,))
-            tasks, requests = db.execute('SELECT tasks, requests FROM spend WHERE day=?', (day,)).fetchone()
             if cik is None:
+                requests, = db.execute('SELECT requests FROM spend WHERE day=?', (day,)).fetchone()
                 if requests >= REQUESTS_PER_DAY:
                     raise Paused('daily_request_budget')
                 if pilot_id:
@@ -229,15 +261,8 @@ class Ledger:
                                (pilot_id, sequence, request_url, stamp, 'reserved'))
                 db.execute('UPDATE spend SET requests=requests+1 WHERE day=?', (day,))
                 return sequence if pilot_id else None
-            if public:
-                active = db.execute('SELECT cik FROM public_active LIMIT 1').fetchone()
-                if active:
-                    raise Paused('maintenance_worker_busy')
-            previous = db.execute('SELECT next_at FROM filings WHERE cik=?', (cik,)).fetchone()
-            if previous and previous[0] > stamp:
-                raise Paused('same_issuer_already_checked_or_cooling_down')
-            if tasks >= TASKS_PER_DAY or requests >= REQUESTS_PER_DAY:
-                raise Paused('daily_task_budget')
+            if reason := self._admission_reason(db, cik, day, stamp, public=public):
+                raise Paused(reason)
             if pilot_id:
                 raise Paused('pilot_task_already_reserved')
             db.execute('UPDATE spend SET tasks=tasks+1 WHERE day=?', (day,))
@@ -246,6 +271,9 @@ class Ledger:
                 db.execute('INSERT OR REPLACE INTO public_active VALUES(?,?)', (cik, stamp))
             if public_window:
                 db.execute('INSERT INTO consumed_public_windows VALUES(?,?,?,?,?,?,0)', public_window.identity())
+                if public_window.operation_id:
+                    db.execute('INSERT INTO public_operation_tasks VALUES(?,?)',
+                               (public_window.authorization_id, public_window.operation_id))
 
     def succeeded(self, cik):
         with self.connection() as db:
@@ -260,14 +288,15 @@ class Ledger:
         with self.connection() as db:
             return db.execute('SELECT 1 FROM public_active WHERE cik=?', (cik,)).fetchone() is not None
 
-    def recover_interrupted(self, lock_path):
+    def recover_interrupted(self, lock_path, *, keep_cooldown=False):
         try:
             with exclusive(lock_path):
                 with self.connection() as db:
                     db.execute('BEGIN IMMEDIATE')
                     ciks = [row[0] for row in db.execute('SELECT cik FROM public_active').fetchall()]
                     db.execute('DELETE FROM public_active')
-                    db.executemany('DELETE FROM filings WHERE cik=?', ((cik,) for cik in ciks))
+                    if not keep_cooldown:
+                        db.executemany('DELETE FROM filings WHERE cik=?', ((cik,) for cik in ciks))
                 return ciks
         except Paused:
             return []
@@ -320,8 +349,12 @@ class BudgetedSEC(SECClient):
                                                    request_url=request.full_url if self.pilot_id else None,
                                                    public_window=public_window)
                 self._requests += 1
-                if public_window and not public_window.active_at(ledger.clock()):
-                    raise Paused('public_research_window_closed')
+                if public_window:
+                    if not public_window.active_at(ledger.clock()):
+                        raise Paused('public_research_window_closed')
+                    with ledger.connection() as db:
+                        if reason := ledger.stop_reason(db):
+                            raise Paused(reason)
                 limit = min(12, timeout, remaining) if remaining is not None else min(12, timeout)
                 return transport.open(request, timeout=limit)
         super().__init__(contact, ReservedOpener())
@@ -398,9 +431,33 @@ def timeout(_sig, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cik', required=True)
+    command = parser.add_mutually_exclusive_group(required=True)
+    command.add_argument('--cik')
+    command.add_argument('--stop-public-research', action='store_true')
+    command.add_argument('--resume-public-research', metavar='PO_APPROVAL')
     parser.add_argument('--approved-awake-window', action='store_true')
     args = parser.parse_args()
+    if args.stop_public_research or args.resume_public_research is not None:
+        budget = shared_budget()
+        if os.geteuid() != 0 or not DATA_ROOT.is_mount() or not budget.is_file() or budget.is_symlink():
+            parser.error('root access on the existing persistent volume is required')
+        if args.resume_public_research is not None and not re.fullmatch(r'[A-Za-z0-9/_-]{1,80}', args.resume_public_research):
+            parser.error('provide the recorded PO approval reference')
+        # The operator may stop a running worker without waiting for its lock.
+        # Use the existing schema and file, with no migration or implicit create.
+        # Interpret the app-owned SQLite file with app privileges.
+        os.setgroups([])
+        os.setgid(APP_GID)
+        os.setuid(APP_UID)
+        with closing(sqlite3.connect(budget.as_uri() + '?mode=rw', uri=True, timeout=2)) as db, db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            if args.stop_public_research:
+                db.execute('INSERT OR IGNORE INTO control VALUES(?)', (OPERATOR_STOP,))
+            else:
+                db.execute('DELETE FROM control WHERE stop=?', (OPERATOR_STOP,))
+            reason = Ledger.stop_reason(db)
+        print(reason or 'operator_stop_cleared', args.resume_public_research or '', sep=' ')
+        return 0
     if not CIK.fullmatch(args.cik):
         parser.error('invalid CIK')
     if (os.environ.get('HIWD_SEC_MAINTENANCE') != '1' or not args.approved_awake_window

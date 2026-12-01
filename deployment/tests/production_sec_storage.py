@@ -163,8 +163,13 @@ def probe():
     if enabled:
         blocked = {'status': 'blocked', 'reason': 'upstream_stopped'}
         assert request(path + '?cik=' + CIK) == blocked
-        assert request(path, method='POST', payload=payload) == blocked
+        submission = request(path, method='POST', payload=payload)
+        assert {key: submission.get(key) for key in blocked} == blocked, submission
+        assert submission.get('cached') is None, submission
         assert not hits[0]['research_available']
+        if os.environ.get('HIWD_PUBLIC_SEC_RESEARCH_MODE') == 'continuous':
+            reports = request('/api/reports?cik=' + CIK)
+            assert reports == {'reports': [], 'research_mode': 'continuous', 'research_reason': 'upstream_stopped'}
     else:
         request(path + '?cik=' + CIK, status=404)
         request(path, status=404, method='POST', payload=payload)
@@ -214,5 +219,12 @@ def failures():
     print('Active old worker, conflicting ledgers and missing migrated data fail closed')
 
 
+def operator_stop():
+    with closing(sqlite3.connect(shared_budget())) as db:
+        assert set(db.execute('SELECT stop FROM control')) == {('upstream_429',), ('operator_stop',)}
+    print('Root operator stop persisted across a production-image restart')
+
+
 if __name__ == '__main__':
-    {'seed': seed, 'before': before, 'after': after, 'probe': probe, 'failures': failures}[sys.argv[1]]()
+    {'seed': seed, 'before': before, 'after': after, 'probe': probe, 'failures': failures,
+     'operator-stop': operator_stop}[sys.argv[1]]()

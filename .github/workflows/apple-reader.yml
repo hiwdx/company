@@ -112,13 +112,22 @@ jobs:
           }))
           PY
           )
+          operation='{"authorization_id":"continuous-offline-ci","release_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":"sec_10k_10q"}'
           start() {
+            mode=${2:-single}
+            single="$window"
+            continuous=""
+            if test "$mode" = continuous; then
+              single=""
+              continuous="$operation"
+            fi
             docker run -d --name "$container" --network none -v "$volume:/data" -v "$fixture" \
               -e HIWD_FLY_PROXY=1 -e HIWD_PUBLIC_HOSTS=hiwd-company-alpha.fly.dev \
               -e HIWD_PUBLIC_RESEARCH_ENABLED="$1" -e HIWD_SEC_MAINTENANCE=0 \
               -e SEC_USER_AGENT='hiwd company offline CI ops@example.invalid' \
               -e HIWD_RELEASE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-              -e HIWD_PUBLIC_SEC_RESEARCH_WINDOW="$window" "$image"
+              -e HIWD_PUBLIC_SEC_RESEARCH_MODE="$mode" -e HIWD_PUBLIC_SEC_RESEARCH_OPERATION="$continuous" \
+              -e HIWD_PUBLIC_SEC_RESEARCH_WINDOW="$single" "$image"
           }
           check() {
             for i in $(seq 1 12); do
@@ -135,6 +144,14 @@ jobs:
           start 1
           check
           docker restart "$container"
+          check
+          docker rm -f "$container"
+          start 1 continuous
+          check
+          docker exec "$container" python -m hiwd_company.maintenance --stop-public-research
+          docker restart "$container"
+          docker exec "$container" python /app/production_sec_storage.py operator-stop
+          docker exec "$container" python -m hiwd_company.maintenance --resume-public-research offline-ci-approval
           check
           docker rm -f "$container"
           start 0
