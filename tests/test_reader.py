@@ -312,7 +312,7 @@ class MultiIssuerTests(unittest.TestCase):
             '0001045810-26-000021': ('2026-01-25', '215938000000', 'USD', 'annual'),
             '0001628280-26-025362': ('2025-12-31', '3809054300000', 'TWD', 'annual'),
         }
-        self.assertEqual(len(REPORTS), 11)
+        self.assertEqual(len(REPORTS), 12)
         for accession, expected in checkpoints.items():
             with self.subTest(accession=accession):
                 data = read_model(validate_dataset(REPORTS[accession]))
