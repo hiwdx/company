@@ -163,7 +163,9 @@ def probe():
     if enabled:
         blocked = {'status': 'blocked', 'reason': 'upstream_stopped'}
         assert request(path + '?cik=' + CIK) == blocked
-        assert request(path, method='POST', payload=payload) == blocked
+        submission = request(path, method='POST', payload=payload)
+        assert {key: submission.get(key) for key in blocked} == blocked, submission
+        assert submission.get('cached') is None, submission
         assert not hits[0]['research_available']
         if os.environ.get('HIWD_PUBLIC_SEC_RESEARCH_MODE') == 'continuous':
             reports = request('/api/reports?cik=' + CIK)
