@@ -88,3 +88,54 @@ jobs:
             test "$i" != 12
             sleep 1
           done
+      - name: Boot the production image with the legacy private SEC ledger and UID 10001
+        run: |
+          image=hiwd-company-public:ci
+          container=hiwd-sec-storage
+          volume=hiwd-sec-storage-data
+          fixture="${{ github.workspace }}/deployment/tests/production_sec_storage.py:/app/production_sec_storage.py:ro"
+          trap 'docker logs "$container" 2>/dev/null || true; docker rm -f "$container" 2>/dev/null || true; docker volume rm "$volume"' EXIT
+          docker run --rm --network none -v "$volume:/data" -v "$fixture" \
+            --entrypoint python "$image" /app/production_sec_storage.py seed
+          docker run --rm --network none -v "$volume:/data" -v "$fixture" \
+            --user 10001:10001 --entrypoint python "$image" /app/production_sec_storage.py before
+          docker run --rm --network none -v "$volume:/data" -v "$fixture" \
+            --entrypoint python "$image" /app/production_sec_storage.py failures
+          window=$(python - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          now = datetime.now(timezone.utc)
+          print(json.dumps({
+              'authorization_id': 'offline-ci-only', 'cik': '0001018724', 'accession': None,
+              'release_sha': 'a' * 40, 'starts_at': (now - timedelta(minutes=1)).strftime('%FT%TZ'),
+              'expires_at': (now + timedelta(minutes=5)).strftime('%FT%TZ'),
+          }))
+          PY
+          )
+          start() {
+            docker run -d --name "$container" --network none -v "$volume:/data" -v "$fixture" \
+              -e HIWD_FLY_PROXY=1 -e HIWD_PUBLIC_HOSTS=hiwd-company-alpha.fly.dev \
+              -e HIWD_PUBLIC_RESEARCH_ENABLED="$1" -e HIWD_SEC_MAINTENANCE=0 \
+              -e SEC_USER_AGENT='hiwd company offline CI ops@example.invalid' \
+              -e HIWD_RELEASE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+              -e HIWD_PUBLIC_SEC_RESEARCH_WINDOW="$window" "$image"
+          }
+          check() {
+            for i in $(seq 1 12); do
+              if docker exec "$container" python -c 'from http.client import HTTPConnection; c=HTTPConnection("127.0.0.1",8080,timeout=1); c.request("GET","/healthz",headers={"Host":"hiwd-company-alpha.fly.dev"}); assert c.getresponse().status==200' 2>/dev/null; then
+                break
+              fi
+              test "$i" != 12
+              sleep 1
+            done
+            docker exec "$container" setpriv --reuid=10001 --regid=10001 --clear-groups --no-new-privs \
+              python /app/production_sec_storage.py probe
+            docker exec "$container" python /app/production_sec_storage.py after
+          }
+          start 1
+          check
+          docker restart "$container"
+          check
+          docker rm -f "$container"
+          start 0
+          check

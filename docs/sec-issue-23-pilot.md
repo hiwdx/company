@@ -32,7 +32,8 @@ On success, the isolated report store and source cache are written below
 verified filing and compare its SHA-256 without constructing an SEC client.
 The evidence summary is written to
 `/data/maintenance/adbe-pilot/pilot-result.json`; the shared request ledger is
-`/data/maintenance/budget.sqlite`. A failed or interrupted run remains
+`/data/sec-shared/budget.sqlite`, migrated from `/data/maintenance/budget.sqlite`.
+A failed or interrupted run remains
 consumed and cannot be restarted under the same one-shot run ID.
 
 Public research stayed disabled throughout the pilot. The verified filing was

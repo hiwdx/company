@@ -13,6 +13,7 @@ from .catalog import CIK
 from .discovery import Research
 from .maintenance import BudgetedSEC, Ledger, Paused, exclusive
 from .sec import SECClient
+from .sec_storage import DATA_ROOT, LOCK_NAME, shared_budget
 from .store import Store
 
 
@@ -20,9 +21,9 @@ RUN_ID = 'issue23-adbe-once'
 TICKER = 'ADBE'
 REQUEST_LIMIT = 5
 WALL_SECONDS = 120
-READ_DB = Path('/data/maintenance/adbe-pilot/sources.sqlite')
-LEDGER_DB = Path('/data/maintenance/budget.sqlite')
-LOCK_PATH = Path('/data/maintenance/adbe-pilot.lock')
+READ_DB = DATA_ROOT / 'maintenance/adbe-pilot/sources.sqlite'
+LEDGER_DB = shared_budget()
+LOCK_PATH = LEDGER_DB.with_name(LOCK_NAME)
 
 
 class PilotFailure(RuntimeError):
@@ -181,7 +182,6 @@ def main(argv=None):
     os.umask(0o077)
     started = time.monotonic()
     deadline = started + WALL_SECONDS
-    LOCK_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with exclusive(LOCK_PATH):
             ledger = Ledger(LEDGER_DB)
