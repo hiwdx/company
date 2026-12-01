@@ -362,9 +362,13 @@ function refreshReportOptions(reports, accession) {
     option.value = entry.accession;
     return option;
   }));
-  if (!reports.length) select.append(el('option', '', '当前没有可选报告'));
+  if (accession && !reports.some(row => row.accession === accession)) {
+    const unavailable = el('option', '', '报告暂不可用 · ' + accession);
+    unavailable.value = accession;
+    select.append(unavailable);
+  } else if (!reports.length) select.append(el('option', '', '当前没有可选报告'));
   select.disabled = !reports.length;
-  if (accession && reports.some(row => row.accession === accession)) select.value = accession;
+  if (accession) select.value = accession;
 }
 
 function updateResearchAction() {
@@ -651,14 +655,16 @@ function renderAnnouncements() {
 }
 
 async function readSelected() {
+  const params = new URL(location.href).searchParams;
   if ($('report').disabled)
-    return !cik ? initialize() : published ? loadReports() : startResearch();
+    return !cik ? initialize() : published ? loadReports(params.get('report'), params.get('version')) : startResearch();
   const accession = $('report').value;
   const report = reportList.find(item => item.accession === accession);
   if (!published && report && ['discovered', 'revision_pending', 'needs_semantic_review'].includes(report.status))
     return startResearch(accession);
   const pending = continuousResearch && report?.status === 'discovered';
-  const version = published && !pending ? report?.sha256 : null;
+  const pinned = params.get('report') === accession ? params.get('version') : null;
+  const version = published && !pending ? pinned || report?.sha256 : null;
   const id = beginLoad(accession, version);
   if (continuousResearch) {
     updateResearchAction();

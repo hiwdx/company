@@ -251,3 +251,25 @@ test('an unversioned pending link reopens the same original without substituting
     ['/api/reports', {cik}],
   ]);
 });
+
+test('a missing selection and retries retain the requested accession and pinned version', async () => {
+  const {calls, events, loadReports, sandbox, $} = reader();
+  sandbox.request = (path, params) => {
+    calls.push([path, {...params}]);
+    if (path === '/api/reports') return {research_mode: 'continuous', reports: [
+      {accession, sha256: version, original_url: original(accession)},
+    ]};
+    throw Error('not_found');
+  };
+  await loadReports(historical, historicalVersion);
+  assert.equal($('report').value, historical);
+  assert.match($('report').children[1].textContent, /报告暂不可用/);
+  assert.equal($('error-source').children.length, 0);
+  assert.equal($('financials').hidden, true);
+  await events['retry:click']();
+  assert.deepEqual(calls, [
+    ['/api/reports', {cik}],
+    ['/api/reader', {cik, accession: historical, version: historicalVersion, unit: 'millions'}],
+    ['/api/reader', {cik, accession: historical, version: historicalVersion, unit: 'millions'}],
+  ]);
+});
