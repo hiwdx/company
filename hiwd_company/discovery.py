@@ -301,7 +301,9 @@ class Research:
         return (result.get('status') == 'complete'
                 and self.clock() - datetime.fromisoformat(result['observed_at']) < RESULT_TTL)
 
-    def run(self, cik, accession=None):
+    def run(self, cik, accession=None, *, max_history_pages=MAX_ARCHIVE_PAGES, fail_on_incomplete_history=False):
+        if not isinstance(max_history_pages, int) or not 0 <= max_history_pages <= MAX_ARCHIVE_PAGES:
+            raise ValueError('invalid_history_page_limit')
         catalog, directory_receipt = self.catalog()
         if cik not in catalog:
             raise EvidenceError('issuer_not_in_official_directory')
@@ -320,7 +322,7 @@ class Research:
         def read_history(name):
             nonlocal requested
             requested += 1
-            if requested > MAX_ARCHIVE_PAGES:
+            if requested > max_history_pages:
                 return None
             try:
                 return json.loads(self.source.fetch(f'{DATA}/submissions/{name}', ttl=ORIGINAL_TTL)[0])
@@ -329,6 +331,8 @@ class Research:
 
         window = collect_window(index, cik, cutoff.isoformat(), (cutoff - timedelta(days=HISTORY_DAYS - 1)).isoformat(),
                                 read_history)
+        if fail_on_incomplete_history and (window['missing_pages'] or window['rejected_pages']):
+            raise EvidenceError('pilot_history_incomplete')
         historical, rows = periodic_filings(window, cik)
         listed_latest = historical[0] if historical else None
         selected_default = listed_latest

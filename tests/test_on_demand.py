@@ -136,14 +136,25 @@ class PublicSECResearchE2ETests(unittest.TestCase):
         result = b''.join(app(env, lambda line, _headers: status.append(int(line.split()[0]))))
         return status[0], json.loads(result) if result else None
 
-    def offline_transport(self, *, directory_status=200):
+    def offline_transport(self, *, directory_status=200, ticker='ZZQQ', history_page_count=0):
         issuer = {**ISSUER, 'name': 'Previously Unknown Inc', 'label': 'Previously Unknown Inc'}
+        issuer['securities'] = [{'ticker': ticker, 'exchange': 'Nasdaq', 'type': 'SEC 挂牌证券'}]
         accession = ACC
         filing = {**FILING, 'primaryDocument': 'new-20260930.htm'}
         directory_body = json.dumps({'fields': ['cik', 'name', 'ticker', 'exchange'],
-                                     'data': [[1001, 'Previously Unknown Inc', 'ZZQQ', 'Nasdaq']] }).encode()
-        index = {'cik': 1001, 'name': issuer['name'], 'tickers': ['ZZQQ'], 'sic': '5000',
-                 'sicDescription': 'Retail', 'filings': {'recent': arrays(filing), 'files': []}}
+                                     'data': [[1001, 'Previously Unknown Inc', ticker, 'Nasdaq']] }).encode()
+        history = []
+        for number in range(1, history_page_count + 1):
+            year = 2026 - number
+            filing_date = f'{year}-01-09'
+            history_row = {'accessionNumber': f'0000001001-{str(year)[-2:]}-00000{number}',
+                           'filingDate': filing_date, 'reportDate': f'{year-1}-12-31',
+                           'form': '10-K', 'primaryDocument': f'prior-{year}.htm'}
+            name = f'CIK{CIK}-submissions-{number:03}.json'
+            history.append({'name': name, 'filingFrom': filing_date,
+                            'filingTo': filing_date, 'filingCount': 1})
+        index = {'cik': 1001, 'name': issuer['name'], 'tickers': [ticker], 'sic': '5000',
+                 'sicDescription': 'Retail', 'filings': {'recent': arrays(filing), 'files': history}}
         facts = json.dumps(companyfacts()).encode()
         archive = (f"https://www.sec.gov/Archives/edgar/data/{int(CIK)}/"
                    f"{accession.replace('-', '')}/{filing['primaryDocument']}")
@@ -153,6 +164,13 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             f'https://data.sec.gov/api/xbrl/companyfacts/CIK{CIK}.json': facts,
             archive: financial_document(),
         }
+        for number, descriptor in enumerate(history, 1):
+            year = 2026 - number
+            filing_date = f'{year}-01-09'
+            row = {'accessionNumber': f'0000001001-{str(year)[-2:]}-00000{number}',
+                   'filingDate': filing_date, 'reportDate': f'{year-1}-12-31',
+                   'form': '10-K', 'primaryDocument': f'prior-{year}.htm'}
+            payloads[f"https://data.sec.gov/submissions/{descriptor['name']}"] = json.dumps(arrays(row)).encode()
 
         class Response:
             status = 200

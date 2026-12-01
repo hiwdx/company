@@ -25,6 +25,7 @@ class SourceResult:
     http_status: int = 0
     mime: str = ''
     server_date: str = ''
+    response_bytes: int = 0
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -156,8 +157,9 @@ class SECClient:
                 status, mime = response.status, response.headers.get('Content-Type', '')
                 state = self.record_status(status, mime, expected)
                 body = response.read(MAX_BODY + 1) if state == 'ok' else b''
+                response_bytes = len(body) if body else int(response.headers.get('Content-Length') or 0)
                 if len(body) > MAX_BODY:
-                    return SourceResult('size_limit', http_status=status, mime=mime)
+                    return SourceResult('size_limit', http_status=status, mime=mime, response_bytes=len(body))
                 if state == 'ok':
                     try:
                         if expected == 'json' and not isinstance(json.loads(body), dict):
@@ -171,10 +173,16 @@ class SECClient:
                                 state = 'error_document'
                     except (ValueError, UnicodeError):
                         state = 'parse_failed'
-                return SourceResult(state, body if state == 'ok' else b'', status, mime, response.headers.get('Date', ''))
+                return SourceResult(state, body if state == 'ok' else b'', status, mime,
+                                    response.headers.get('Date', ''), response_bytes)
         except HTTPError as exc:
             mime = exc.headers.get('Content-Type', '')
-            return SourceResult(self.record_status(exc.code, mime, expected), http_status=exc.code, mime=mime)
+            try:
+                response_bytes = int(exc.headers.get('Content-Length') or 0)
+            except ValueError:
+                response_bytes = 0
+            return SourceResult(self.record_status(exc.code, mime, expected), http_status=exc.code,
+                                mime=mime, response_bytes=response_bytes)
         except (URLError, socket.timeout, TimeoutError):
             return SourceResult('fetch_failed')
 
