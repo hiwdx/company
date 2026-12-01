@@ -35,7 +35,11 @@ The evidence summary is written to
 `/data/maintenance/budget.sqlite`. A failed or interrupted run remains
 consumed and cannot be restarted under the same one-shot run ID.
 
-Public research stays disabled throughout. The verified filing is not
-published to the public reader by this pilot. Review the receipt, exact SEC
-request count, filing identity, verification status, SHA-256, and storage
-measurements before deciding whether any later product change is warranted.
+Public research stayed disabled throughout the pilot. The verified filing was
+initially kept outside the public reader. PM later accepted the reported pilot
+result in Issue #23 and explicitly stated that this was not an independent
+read of the Fly database or SEC original. A separate PO instruction authorizes
+publication of the single report; its accession, report-file SHA, original
+document SHA, pilot run ID, pilot evidence comment, and PM acceptance comment
+are bound in `docs/evidence/adbe-publication-approval.json`. This approval does
+not enable public SEC requests or authorize deployment.

@@ -2,12 +2,21 @@
 
 ## Scope and current support
 
-The public reader can search the official SEC issuer directory, verify a
-candidate against its submissions record, and request one filing at a time.
-No issuer-specific configuration, paid data provider, or paid model is used.
-Only facts accepted by the existing original-document and company-facts
-verification pipeline are stored as readable financial facts. Unverified
-filings remain linked to their official source.
+The existing gated research path can search the official SEC issuer directory,
+verify a candidate against its submissions record, and request one filing at
+a time. No issuer-specific configuration, paid data provider, or paid model is
+used. Only facts accepted by the original-document and Company Facts
+verification pipeline become readable financial facts. Unverified filings
+remain linked to their official source.
+
+**Read-only search of a previously cached SEC directory is not implemented
+when public SEC research is disabled.** With the current Fly flag at `0`,
+`/api/search` searches only the reviewed seed issuers; it does not open the SEC
+cache. Directory lookup is still coupled to `HIWD_PUBLIC_RESEARCH_ENABLED`.
+Decoupling cache-only directory reads from SEC networking is explicitly
+deferred to the next independent PR. Do not describe that capability as live
+or completed by this change. An expired or missing directory can contact SEC
+only after the separate public research switch is enabled and approved.
 
 Automated numeric extraction currently supports 10-K and 10-Q only. The
 acquisition plan lists the latest three annual filings and latest four
@@ -22,6 +31,18 @@ The current code does not fetch or numerically parse 20-F or 6-K. Those forms
 remain official-source navigation until separate adapters and reconciliation
 tests are reviewed. Therefore, the 3 annual + 4 interim target is a staged
 coverage plan, not a claim that seven reports are automatically materialized.
+
+The candidate release artifact contains one Adobe 10-Q from the accepted
+Issue #23 pilot. Its six financial measures and comparative values remain in
+the verified schema, with SEC anchors, periods, currency, taxonomy, source
+hash, and Company Facts receipt. Publication strips narrative text and
+segment figures. A separate, hash-pinned PO authorization record binds the
+public-release instruction to this exact report file, source-document SHA,
+pilot run ID, pilot evidence comment, and PM acceptance comment. PM acceptance
+of the reported pilot is not represented as an independent reading of the
+Fly database or SEC original. This remains one report, not complete Adobe
+history. The 3 annual / 4 interim acquisition plan is unchanged and fetches
+at most one selected filing in a user-requested task.
 
 For supported forms, SEC submissions metadata and the canonical filing are
 rechecked before extraction. The parser runs in a separate no-network process;
@@ -48,6 +69,13 @@ reused, and an expired or missing summary may refresh official directory and
 filing metadata subject to the existing daily budgets and issuer cooldown.
 Finding new disclosures does not require re-fetching a known filing's
 financial facts or original document.
+
+The active release seed is overlaid read-only with the shared research store.
+This lets the discovery pipeline recognize a report already verified and
+published in the current release without copying release data into a
+rollback-sensitive cache or fetching the known report's original/Company
+Facts again. Explicit research requests for an accession already in the active
+seed return `already_verified`.
 
 One worker and a persistent process lock prevent duplicate cross-process
 research. A durable active-task reservation is released on restart; completed
@@ -119,29 +147,17 @@ actual usage. Production SEC remains disabled, and this PR does not wake or
 inspect the production machine. An approved live test should measure database
 files and `/data` directly before and after the single request.
 
-## Production switch and minimum Fly SEC test proposal
+## Production switch and activation boundary
 
-Both Fly configurations keep `HIWD_PUBLIC_RESEARCH_ENABLED=0`. No SEC request
-was made by this change. Public automatic research must remain off until a
-separate PO authorization is recorded.
+Both Fly configurations and the release resource guard keep
+`HIWD_PUBLIC_RESEARCH_ENABLED=0`. The feature implementation and approved
+Adobe seed do not change that setting. Opening SEC directory refresh and
+public on-demand research in production requires a separate PO decision and a
+later reviewed release. Cache-only official directory search is a separate,
+deferred change; enabling it would not enable SEC requests or research POSTs.
+When network research is separately enabled, requests continue to use the
+existing shared cache, daily budget, request limit, issuer cooldown, task
+deduplication, failure backoff, storage caps, and automatic machine sleep.
 
-The smallest useful live check should be a separately approved one-shot test
-on the existing machine and volume, with no change to DNS, VM count, volume,
-or public feature switch:
-
-1. Record UTC time, current release SHA, SEC switch state, machine state, and
-   `/data` free/used bytes before the request.
-2. Use the already PO-authorized project contact in the SEC User-Agent and
-   perform exactly one GET to the official SEC company/ticker/exchange
-   directory. Do not retry on 403, 429, DNS, TLS, or timeout failure.
-3. Record response status, SEC Date, content type, byte count, SHA-256, elapsed
-   time, daily-budget delta, cache-database delta, and `/data` usage after.
-4. Confirm the request came only from the existing Fly app, the official SEC
-   hostname was used, no report task or public automatic-research switch was
-   enabled, and the app returned to auto-stop behavior.
-5. Keep the global stop switch engaged after any 403/429. Report the result to
-   PM/PO before considering a later, separately approved filing test.
-
-This is a proposal only; it is not executed by this PR. No credentials are
-stored in GitHub, no paid services are introduced, and no Cloudflare service
-is used.
+No credentials are stored in GitHub. No paid services or Cloudflare services
+are introduced.

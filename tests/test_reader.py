@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from hiwd_company.catalog import search
+from hiwd_company.catalog import issuers as reviewed_issuers, search
 from hiwd_company.sec import MAX_BODY
 from hiwd_company.domain import EvidenceError, display_amount, validate_claim, yoy
 from hiwd_company.importer import import_report, normalized, parse_document
@@ -290,6 +290,21 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(self.get(path)[0], 404)
         self.assertEqual(self.get('/api/reader?url=http://127.0.0.1')[0], 400)
 
+class LocalSearchTests(unittest.TestCase):
+    def test_local_search_retains_every_reviewed_issuer(self):
+        with tempfile.TemporaryDirectory() as root:
+            handler = handler_for(Store(Path(root) / 'test.sqlite'))
+            search_issuers = handler.search_issuers
+            self.assertIsNotNone(search_issuers)
+        for issuer in reviewed_issuers():
+            for security in issuer['securities']:
+                with self.subTest(ticker=security['ticker']):
+                    result = search_issuers(None, security['ticker'])
+                    self.assertEqual(result['status'], 'ok')
+                    self.assertIn(issuer['cik'], {row['cik'] for row in result['candidates']})
+        result = search_issuers(None, 'ADBE')
+        self.assertEqual(result['status'], 'ok')
+        self.assertIn('0000796343', {row['cik'] for row in result['candidates']})
 
 class MultiIssuerTests(unittest.TestCase):
     def test_search_name_ticker_and_ambiguity(self):
@@ -312,7 +327,7 @@ class MultiIssuerTests(unittest.TestCase):
             '0001045810-26-000021': ('2026-01-25', '215938000000', 'USD', 'annual'),
             '0001628280-26-025362': ('2025-12-31', '3809054300000', 'TWD', 'annual'),
         }
-        self.assertEqual(len(REPORTS), 11)
+        self.assertEqual(len(REPORTS), 12)
         for accession, expected in checkpoints.items():
             with self.subTest(accession=accession):
                 data = read_model(validate_dataset(REPORTS[accession]))

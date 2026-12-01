@@ -10,7 +10,7 @@
 | PO 人工部署审批 | `public-alpha` GitHub 环境只接受 `main`，唯一必需审批人为仓库所有者（PO）。允许 PO 审批自己发起的运行，关闭管理员跳过保护规则。PO 在 **Review deployments** 确认本次运行的完整 SHA 和关停时间，再批准。工作流还检查两套主分支 CI 和本次审批记录。 |
 | 独立应用和网络 | 匹配已批准 Fly 组织。只读确认目标 app 名可用，MBE 和其他现有 app 的网络、机器、卷和凭据不参与。只为 Company 设置短有效期的 app-scoped 部署令牌，放入 GitHub environment secret `FLY_PUBLIC_ALPHA_DEPLOY_TOKEN`。PO 在试运行前核对本人已有的 Fly 管理员登录能访问该独立 app 控制面。 |
 | 账单 | 采用现有 PAYG 的毛成本。仅在 Fly 官方明确答复且控制台实际反映后，另列账单豁免影响。若答复仍待定，必须由 PO 指定是否接受毛成本。切换套餐、充值、预订均不属于试运行。 |
-| 逐项公开发布权利 | 核对清单里的每个 accession、文件 SHA、原文 URL、申报日期、核验日期和所展示字段。逐项保留证据链接和审阅结论。原始文件哈希只验证版本。授权不能确认的条目先移出发布产物并重新走 CI。首批 11 份为 AAPL、MSFT、NVDA、TSM 的 10 份有结构化财务数据的报告和 1 份仅原文与附件入口的 6-K；仅附获准的上交所主页文字链接。 |
+| 逐项公开发布权利 | 核对清单里的每个 accession、文件 SHA、原文 URL、申报日期、核验日期和所展示字段。逐项保留证据链接和审阅结论。原始文件哈希只验证版本。授权不能确认的条目先移出发布产物并重新走 CI。初始 11 份为 AAPL、MSFT、NVDA、TSM 的 10 份结构化财务报告和 1 份仅原文与附件入口的 6-K；后续新增 Adobe 10-Q 时必须有独立哈希及 PO 接受的试验依据。仅附获准的上交所主页文字链接。 |
 | 数据和部署开关 | 启用 `noindex, nofollow`。确认 `HIWD_SEC_MAINTENANCE=0`、无 SEC 联系凭据、无开放研究路由、镜像及卷内无未经许可的本地数据。确认 PO 可用时段、明确 UTC 截止时间并准备好关停命令后，才临时将仓库变量 `HIWD_PUBLIC_DEPLOY_ENABLED` 改为 true。窗口结束后恢复为 false。 |
 
 本次 PR 合并并经 PO 授权配置后，在仓库 **Settings → Environments → public-alpha** 添加仓库所有者为唯一 **Required reviewer**，取消 **Prevent self-review** 和 **Allow administrators to bypass configured protection rules**，部署分支选择 **Selected branches and tags**，只添加 Branch `main`。可用已登录的 GitHub CLI 只读核查环境与分支，管理员绕过选项在设置页复核。

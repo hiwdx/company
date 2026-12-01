@@ -238,6 +238,29 @@ class Research:
         self.tasks = {}
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sec-demand')
         self._catalog = None
+        # The public release seed is a separately rebuilt, hash-pinned store.
+        # It is overlaid at read time so a release rollback cannot leak rows
+        # from a previous seed into the durable on-demand report database.
+        self.seed_store = None
+
+    def stored_reports(self, cik):
+        """Merge durable research rows with the active release's verified seed."""
+        dynamic = self.store.reports(cik)
+        if self.seed_store is None:
+            return dynamic
+        by_accession = {row['accession']: row for row in dynamic}
+        for row in self.seed_store.reports(cik):
+            # The active release artifact is the approved public version for
+            # an accession and wins over a possibly older cached copy.
+            by_accession[row['accession']] = row
+        return sorted(by_accession.values(), key=lambda row: (row.get('report_end', ''),
+                                                               row.get('published_on', '')), reverse=True)
+
+    def stored_report(self, cik, accession):
+        """Read a verified version from research storage or the active release seed."""
+        dynamic = self.store.read(cik, accession)
+        seed = self.seed_store.read(cik, accession) if self.seed_store is not None else None
+        return seed or dynamic
 
     def close(self):
         self.pool.shutdown(wait=True)
@@ -337,7 +360,7 @@ class Research:
         listed_latest = historical[0] if historical else None
         selected_default = listed_latest
         if listed_latest and listed_latest['is_amendment']:
-            active = next((item for item in self.store.reports(cik)
+            active = next((item for item in self.stored_reports(cik)
                            if item['accession'] == listed_latest['accession'] and item['status'] == 'financials_verified'), None)
             if not active and listed_latest.get('base_accession'):
                 selected_default = next(item for item in historical if item['accession'] == listed_latest['base_accession'])
@@ -353,7 +376,7 @@ class Research:
                   'verification': 'no_periodic_filing_in_window',
                   'index_refresh_status': index_receipt.get('refresh_status'),
                   'receipts': {'directory': directory_receipt, 'submissions': index_receipt}}
-        existing = self.store.reports(cik)
+        existing = self.stored_reports(cik)
         verified_accessions = {row['accession'] for row in existing
                                if row['status'] in ('financials_verified', 'document_verified')}
         annual = [row for row in historical if row['form'].removesuffix('/A') in ('10-K', '20-F', '40-F')
@@ -397,7 +420,7 @@ class Research:
                 result['report']['status'] = 'unsupported'
             else:
                 self.materialize(issuer, chosen, record, result, existing)
-        durable = [r for r in self.store.reports(cik) if r['status'] in ('financials_verified', 'document_verified')]
+        durable = [r for r in self.stored_reports(cik) if r['status'] in ('financials_verified', 'document_verified')]
         result['fetched_accessions'] = [r['accession'] for r in durable]
         result['report']['last_verified'] = next((item for item in durable if item['status'] == 'financials_verified'), None)
         try:
@@ -416,7 +439,7 @@ class Research:
             active = next((item for item in existing if item['accession'] == record['accession']
                            and item['status'] in ('financials_verified', 'document_verified')), None)
             if active:
-                stored = self.store.read(cik, record['accession'])
+                stored = self.stored_report(cik, record['accession'])
                 if (not stored or stored['document']['original_url'] != url
                         or stored['document']['report_end'] != record['report_end']
                         or stored['document']['form'] != record['form']):

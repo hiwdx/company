@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 from .catalog import CIK, issuers, search
 from .discovery import SourceUnavailable
 from .domain import ACCESSION, SHA, EvidenceError
+from .publication import build as build_publication
 from .reader import read_model
 from .market_navigation import market_issuers, search_market
 
@@ -23,9 +24,10 @@ def list_reports(store, research, cik):
     if not research:
         return local
     result = research.cache.report(cik)
-    verified = {row['accession']: row for row in research.store.reports(cik)}
     baseline = {row['accession']: row for row in local}
-    durable = {**baseline, **verified}
+    verified = {row['accession']: row for row in research.stored_reports(cik)}
+    # The active, hash-pinned release seed is authoritative for an accession.
+    durable = {**verified, **baseline}
     if not result:
         return sorted(durable.values(), key=lambda row: (row.get('report_end', ''), row.get('published_on', '')),
                       reverse=True)
@@ -34,15 +36,25 @@ def list_reports(store, research, cik):
         accession = item['accession']
         state = 'revision_pending' if item['is_amendment'] else 'discovered'
         prepared = durable.get(accession) or {'status': state}
-        rows.append({'label': item['report_end'], **prepared, **item})
+        row = {'label': item['report_end'], **item, **prepared}
+        if 'is_amendment' in item:
+            row['is_amendment'] = item['is_amendment']
+        rows.append(row)
     seen = {item['accession'] for item in rows}
     return rows + [item for item in durable.values() if item['accession'] not in seen]
 
 
 def handler_for(store, research=None):
     catalog = issuers()
+    known = {row['cik'] for row in catalog}
+    for row in build_publication()['issuers']:
+        if row['cik'] not in known:
+            catalog.append(row)
+            known.add(row['cik'])
     supported = {issuer['cik'] for issuer in catalog}
     navigation = market_issuers()
+    if research is not None:
+        research.seed_store = store
 
     class Handler(BaseHTTPRequestHandler):
         server_version = 'hiwd-company-local'
@@ -150,6 +162,7 @@ def handler_for(store, research=None):
             cik = params.get('cik')
             if (cik is None and path.path != '/api/reader') or (cik is not None and not CIK.fullmatch(cik)):
                 return self.respond(400, {'status': 'invalid_query'})
+            target_cik = cik or ('0000320193' if '0000320193' in supported else sorted(supported)[0])
             if path.path == '/api/research':
                 return self.respond(200, research.status(cik) if research else {'status': 'not_requested'})
             if path.path == '/api/reports':
@@ -161,18 +174,36 @@ def handler_for(store, research=None):
                     or unit not in ('millions', 'hundred_millions')):
                 return self.respond(400, {'status': 'invalid_query'})
             try:
-                data = research.store.read(cik, accession, version) if research and cik else None
+                if accession and research:
+                    seeded = store.read(target_cik, accession)
+                    if seeded:
+                        data = (seeded if not version or seeded['document']['original_sha256'] == version
+                                else None)
+                    else:
+                        data = research.store.read(target_cik, accession, version)
+                elif accession:
+                    data = store.read(target_cik, accession, version)
+                elif research:
+                    reports = research.stored_reports(target_cik)
+                    latest = max(reports, key=lambda row: (row['form'] != '6-K', row['report_end'],
+                                                           row['published_on']), default=None)
+                    if latest:
+                        seeded = store.read(target_cik, latest['accession'])
+                        data = (seeded if seeded and seeded['document']['original_sha256'] == latest['sha256']
+                                else research.store.read(target_cik, latest['accession'], latest['sha256']))
+                    else:
+                        data = None
+                else:
+                    data = store.read(target_cik, accession, version)
                 needs_review = data and data.get('schema_version') == 3
                 if needs_review:
                     data = None
                 if data is None:
-                    data = store.read(cik, accession, version)
-                if data is None:
                     if needs_review and accession:
                         return self.respond(409, {'status': 'needs_semantic_review'})
-                    if research and cik and research.cache.report(cik):
+                    if research and research.cache.report(target_cik):
                         return self.respond(409, {'status': 'report_not_verified'})
-                    return self.respond(404, {'status': 'unsupported' if cik and cik not in supported else 'not_found'})
+                    return self.respond(404, {'status': 'unsupported' if target_cik not in supported else 'not_found'})
                 divisor = '1000000' if unit == 'millions' else '100000000'
                 return self.respond(200, read_model(data, divisor))
             except (EvidenceError, ValueError, KeyError):

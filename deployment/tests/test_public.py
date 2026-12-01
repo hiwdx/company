@@ -1,6 +1,8 @@
 import json
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
@@ -150,6 +152,23 @@ class PublicReaderTests(unittest.TestCase):
         (self.root / 'data/reports').mkdir(parents=True)
         (self.root / ('data/reports/' + entry['accession'] + '.json')).write_text('{}')
         with self.assertRaisesRegex(ValueError, 'publication_hash_mismatch'):
+            build(self.root)
+
+    def test_adobe_publication_approval_is_bound_to_exact_report_bytes(self):
+        from hiwd_company.catalog import ROOT
+        shutil.copytree(ROOT / 'data/reports', self.root / 'data/reports')
+        shutil.copytree(ROOT / 'docs/evidence', self.root / 'docs/evidence')
+        (self.root / 'deployment').mkdir()
+        manifest = json.loads((ROOT / 'deployment/publication.json').read_bytes())
+        (self.root / 'deployment/publication.json').write_text(json.dumps(manifest))
+        entry = next(row for row in manifest['reports'] if row['accession'] == '0000796343-26-000156')
+        approval_path = self.root / entry['publication_approval']['path']
+        approval = json.loads(approval_path.read_bytes())
+        approval['report']['file_sha256'] = '0' * 64
+        approval_path.write_text(json.dumps(approval))
+        entry['publication_approval']['sha256'] = sha256(approval_path.read_bytes()).hexdigest()
+        (self.root / 'deployment/publication.json').write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'publication_basis_not_approved_for_evidence'):
             build(self.root)
 
 
