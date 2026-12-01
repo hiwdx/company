@@ -2,8 +2,9 @@
   "schema": 1,
   "decision": "po_approved_publication",
   "approved_on": "2026-12-01",
-  "authority": "Product Owner instruction in the project conversation",
-  "instruction": "将已经核验的 Adobe 财报安全纳入公开阅读器，不重复请求 SEC。",
+  "authority": "Product Owner explicit publication approval in the project conversation",
+  "instruction": "我作为 PO，批准公开发布 Issue #23 已核验的 Adobe 10-Q（accession：0000796343-26-000156），以 PR #25 审核绑定的报告文件及原文 SHA-256 为准。",
+  "pm_review": "https://github.com/hiwdx/company/pull/25#pullrequestreview-6130528246",
   "report": {
     "accession": "0000796343-26-000156",
     "file_sha256": "7d6be2f6568769f988b87d9b4e5d65fc7fc96959362534176f6021dc0714a35b",

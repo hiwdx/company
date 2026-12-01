@@ -76,7 +76,7 @@
       "pilot_run_id": "issue23-adbe-once",
       "publication_approval": {
         "path": "docs/evidence/adbe-publication-approval.json",
-        "sha256": "5c751c7ff29c6a6b847a9e8ed355ba91f4ae79d41a95d06fa86241773016c375"
+        "sha256": "a77084349bb3f3a4c42c3903600922742e47455317555fd411928f45edb5d285"
       }
     }
   ],

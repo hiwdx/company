@@ -69,8 +69,11 @@ def build(root=ROOT):
                 and sha256(approval_raw).hexdigest() == approval_ref.get('sha256')
                 and approval.get('schema') == 1
                 and approval.get('decision') == 'po_approved_publication'
-                and approval.get('authority') == 'Product Owner instruction in the project conversation'
-                and approval.get('instruction') == '将已经核验的 Adobe 财报安全纳入公开阅读器，不重复请求 SEC。'
+                and approval.get('authority') == 'Product Owner explicit publication approval in the project conversation'
+                and approval.get('instruction') == (
+                    '我作为 PO，批准公开发布 Issue #23 已核验的 Adobe 10-Q（accession：0000796343-26-000156），'
+                    '以 PR #25 审核绑定的报告文件及原文 SHA-256 为准。')
+                and approval.get('pm_review') == 'https://github.com/hiwdx/company/pull/25#pullrequestreview-6130528246'
                 and approval.get('approved_on') == entry['reviewed_on']
                 and report_approval.get('accession') == key
                 and report_approval.get('file_sha256') == sha256(raw).hexdigest() == entry['sha256']
