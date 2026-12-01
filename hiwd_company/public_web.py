@@ -18,6 +18,7 @@ from .discovery import (MAX_CACHE_BYTES, MAX_LEDGER_DB_BYTES, MAX_REPORT_DB_BYTE
                         RESULT_TTL, Research, SourceUnavailable)
 from .maintenance import BudgetedSEC, Ledger, Paused, exclusive
 from .market_navigation import search_market
+from .offline_directory import FILENAME as DIRECTORY_SNAPSHOT, load as load_directory_snapshot
 from .reader import read_model
 from .server import ASSETS
 from .store import Store, validate_dataset
@@ -166,6 +167,7 @@ class Reader:
         self.navigation = catalogue['navigation']
         self.store = store
         self.research = research
+        self.offline_directory = None
         if research is not None:
             research.seed_store = store
         allowed = {row['cik'] for row in self.issuers}
@@ -210,34 +212,48 @@ class Reader:
             row['document']['form'] != '6-K', row['document']['report_end'],
             row['document']['published_on']), default=None)
 
+    def search_issuers(self, text):
+        market = search_market(text, self.navigation)
+        if market:
+            return 200, {'status': 'ok', 'scope': 'reviewed_market_navigation', 'candidates': market}
+        entries = search(text, self.issuers)
+        if self.research and text.strip():
+            try:
+                official = self.research.search(text)
+                seen = {row['cik'] for row in official['candidates']}
+                official['candidates'] += [row for row in entries if row['cik'] not in seen]
+                for candidate in official['candidates']:
+                    candidate['has_reviewed_snapshot'] = (bool(self.reports.get(candidate['cik']))
+                                                          or bool(self.research.store.reports(candidate['cik'])))
+                if official['candidates']:
+                    official['status'] = 'ok'
+                return 200, official
+            except (SourceUnavailable, ValueError, KeyError, TypeError, AttributeError,
+                    OSError, sqlite3.Error) as exc:
+                return 200, {'status': 'ok' if entries else 'source_unavailable',
+                             'scope': 'reviewed_sample_catalog',
+                             'reason': 'storage_limit' if isinstance(exc, sqlite3.Error) else str(exc),
+                             'candidates': entries}
+        if self.offline_directory and text.strip():
+            snapshot, error = self.offline_directory
+            if error:
+                return 200, {'status': 'ok' if entries else 'source_unavailable', 'candidates': entries,
+                             'scope': 'reviewed_sample_catalog', 'reason': error}
+            matches, receipt = snapshot.search(text)
+            matched_ciks = {row['cik'] for row in matches}
+            matches += [row for row in entries if row['cik'] not in matched_ciks]
+            for candidate in matches:
+                candidate['has_reviewed_snapshot'] = bool(self.reports.get(candidate['cik']))
+            return 200, {'status': 'ok' if matches else 'not_found', 'scope': 'sec_directory_cache',
+                         'candidates': matches, 'directory': receipt}
+        return 200, {'status': 'ok' if entries else 'unsupported',
+                     'scope': 'reviewed_sample_catalog', 'candidates': entries}
+
     @lru_cache(maxsize=96)
     def output(self, path, params):
         q = dict(params)
         if path == '/api/search':
-            text = q.get('q', '')
-            market = search_market(text, self.navigation)
-            if market:
-                return 200, {'status': 'ok', 'scope': 'reviewed_market_navigation', 'candidates': market}
-            entries = search(text, self.issuers)
-            if self.research and text.strip():
-                try:
-                    official = self.research.search(text)
-                    seen = {row['cik'] for row in official['candidates']}
-                    official['candidates'] += [row for row in entries if row['cik'] not in seen]
-                    for candidate in official['candidates']:
-                        candidate['has_reviewed_snapshot'] = (bool(self.reports.get(candidate['cik']))
-                                                              or bool(self.research.store.reports(candidate['cik'])))
-                    if official['candidates']:
-                        official['status'] = 'ok'
-                    return 200, official
-                except (SourceUnavailable, ValueError, KeyError, TypeError, AttributeError,
-                        OSError, sqlite3.Error) as exc:
-                    return 200, {'status': 'ok' if entries else 'source_unavailable',
-                                 'scope': 'reviewed_sample_catalog',
-                                 'reason': 'storage_limit' if isinstance(exc, sqlite3.Error) else str(exc),
-                                 'candidates': entries}
-            return 200, {'status': 'ok' if entries else 'unsupported',
-                         'scope': 'reviewed_sample_catalog', 'candidates': entries}
+            return self.search_issuers(q.get('q', ''))
         if path == '/api/navigation':
             for row in self.navigation:
                 if row['issuer_id'] == q.get('issuer'):
@@ -395,7 +411,10 @@ class PublicWeb:
         if self.research and path in ('/api/search', '/api/reports', '/api/reader'):
             self.reader.output.cache_clear()
         try:
-            status, data = self.reader.output(path, params)
+            if path == '/api/search' and self.reader.offline_directory:
+                status, data = self.reader.search_issuers(dict(params).get('q', ''))
+            else:
+                status, data = self.reader.output(path, params)
         except (sqlite3.Error, OSError):
             return send(503, {'status': 'storage_limit'})
         dynamic = self.research is not None and path in ('/api/search', '/api/reports', '/api/reader')
@@ -477,5 +496,7 @@ def create_app():
         ledger_dir = directory / 'maintenance'
         ledger_dir.mkdir(mode=0o700, exist_ok=True)
         research = PublicResearch(directory / 'sec-research.sqlite', ledger_dir / 'budget.sqlite', user_agent)
-    return PublicWeb(_release_reader(directory, blob, research), hosts,
-                     trust_fly_proxy=flags == '1', research=research)
+    reader = _release_reader(directory, blob, research)
+    if research is None:
+        reader.offline_directory = load_directory_snapshot(directory / DIRECTORY_SNAPSHOT)
+    return PublicWeb(reader, hosts, trust_fly_proxy=flags == '1', research=research)

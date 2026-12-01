@@ -9,14 +9,15 @@ used. Only facts accepted by the original-document and Company Facts
 verification pipeline become readable financial facts. Unverified filings
 remain linked to their official source.
 
-**Read-only search of a previously cached SEC directory is not implemented
-when public SEC research is disabled.** With the current Fly flag at `0`,
-`/api/search` searches only the reviewed seed issuers; it does not open the SEC
-cache. Directory lookup is still coupled to `HIWD_PUBLIC_RESEARCH_ENABLED`.
-Decoupling cache-only directory reads from SEC networking is explicitly
-deferred to the next independent PR. Do not describe that capability as live
-or completed by this change. An expired or missing directory can contact SEC
-only after the separate public research switch is enabled and approved.
+With public SEC research disabled, the public reader can search an installed
+SEC directory snapshot using issuer names or tickers. Published issuers open
+their current reports. Directory-only issuers have an empty report list.
+`/api/search` identifies directory matches with `scope=sec_directory_cache`
+and reports the observation date and freshness. A snapshot older than one day
+remains searchable and is marked stale. A missing or invalid snapshot falls
+back to the reviewed catalogue and returns the corresponding directory status.
+The existing search and report views display these results. Research endpoints
+remain closed in this mode.
 
 Automated numeric extraction currently supports 10-K and 10-Q only. The
 acquisition plan lists the latest three annual filings and latest four
@@ -53,6 +54,35 @@ inside the production container with external networking disabled and the
 required isolation flag set.
 
 ## Fetching, caching, recovery, and limits
+
+### Install a directory snapshot from the accepted Issue #23 cache
+
+The public process reads `/data/sec-directory.snapshot.json` at startup. To
+prepare it, an operator with access to the existing volume compares the saved
+directory GET receipt with the accepted pilot attempt in the separate budget
+ledger. Use the directory SHA-256 from that attempt, for
+`https://www.sec.gov/files/company_tickers_exchange.json`. Review its HTTP
+status, observation date, byte count and issuer-directory scope. Export the
+single approved response:
+
+```sh
+python -m hiwd_company.offline_directory \
+  --database /data/maintenance/adbe-pilot/sources.sqlite \
+  --expected-sha256 "$REVIEWED_DIRECTORY_SHA256" \
+  --output /data/sec-directory.snapshot.json
+chown 10001:10001 /data/sec-directory.snapshot.json
+```
+
+The export opens the cache read-only and copies a single bounded body and
+whitelisted receipt. The reader validates the official URL, date, response size,
+hash and expected SEC fields again. No credentials or other cached resources
+are included. The public process opens the isolated snapshot and its existing
+published report database. Apply the snapshot at the next approved application
+start. Roll back by restoring the prior snapshot or removing it before the next
+start to resume the reviewed catalogue. Export and lookup make zero SEC
+requests and consume no research budget.
+
+### Separately gated network research
 
 Searches use the SEC company/ticker/exchange directory. The shared cache keeps
 fresh results, serves an older cached directory during a blocked refresh, and
@@ -153,8 +183,8 @@ Both Fly configurations and the release resource guard keep
 `HIWD_PUBLIC_RESEARCH_ENABLED=0`. The feature implementation and approved
 Adobe seed do not change that setting. Opening SEC directory refresh and
 public on-demand research in production requires a separate PO decision and a
-later reviewed release. Cache-only official directory search is a separate,
-deferred change; enabling it would not enable SEC requests or research POSTs.
+later reviewed release. Cached issuer-directory search is available with this
+switch off once the separately verified snapshot is installed.
 When network research is separately enabled, requests continue to use the
 existing shared cache, daily budget, request limit, issuer cooldown, task
 deduplication, failure backoff, storage caps, and automatic machine sleep.
