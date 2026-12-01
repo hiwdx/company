@@ -66,6 +66,14 @@
       "sha256": "0a530f785c61562c45b25af8ffb600ca20270afea781899032d607dec1a777d3",
       "rights": "sec_edgar_public_facts_and_official_links",
       "reviewed_on": "2026-11-30"
+    },
+    {
+      "accession": "0000796343-26-000156",
+      "sha256": "7d6be2f6568769f988b87d9b4e5d65fc7fc96959362534176f6021dc0714a35b",
+      "rights": "sec_edgar_public_facts_and_official_links",
+      "reviewed_on": "2026-12-01",
+      "publication_basis": "po_accepted_sec_pilot",
+      "pilot_run_id": "issue23-adbe-once"
     }
   ],
   "navigation": [

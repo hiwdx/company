@@ -61,7 +61,7 @@ class PublicResearch(Research):
                     return saved
             # An explicit accession is a read/reuse request. No accession is a
             # controlled discovery refresh, even if older verified reports exist.
-            verified = self.store.read(cik, accession) if accession else None
+            verified = self.stored_report(cik, accession) if accession else None
             if verified and verified.get('schema_version') != 3:
                 return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
             if any(not task.done() for task in self.tasks.values()):
@@ -166,6 +166,8 @@ class Reader:
         self.navigation = catalogue['navigation']
         self.store = store
         self.research = research
+        if research is not None:
+            research.seed_store = store
         allowed = {row['cik'] for row in self.issuers}
         self.reports = {cik: {} for cik in allowed}
         for data in catalogue['reports']:

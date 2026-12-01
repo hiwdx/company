@@ -35,7 +35,8 @@ The evidence summary is written to
 `/data/maintenance/budget.sqlite`. A failed or interrupted run remains
 consumed and cannot be restarted under the same one-shot run ID.
 
-Public research stays disabled throughout. The verified filing is not
-published to the public reader by this pilot. Review the receipt, exact SEC
-request count, filing identity, verification status, SHA-256, and storage
-measurements before deciding whether any later product change is warranted.
+Public research stayed disabled throughout the pilot. The verified filing was
+initially kept outside the public reader. After PM acceptance, the next
+product change adds this exact hash-pinned report to the public release seed;
+the report remains distinguishable as an accepted automatically verified
+pilot, and that publication does not enable public SEC requests.

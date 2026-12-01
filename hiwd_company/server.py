@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .catalog import CIK, issuers, search
+from .catalog import CIK, search
 from .discovery import SourceUnavailable
 from .domain import ACCESSION, SHA, EvidenceError
+from .publication import build as build_publication
 from .reader import read_model
 from .market_navigation import market_issuers, search_market
 
@@ -40,9 +41,11 @@ def list_reports(store, research, cik):
 
 
 def handler_for(store, research=None):
-    catalog = issuers()
+    catalog = build_publication()['issuers']
     supported = {issuer['cik'] for issuer in catalog}
     navigation = market_issuers()
+    if research is not None:
+        research.seed_store = store
 
     class Handler(BaseHTTPRequestHandler):
         server_version = 'hiwd-company-local'

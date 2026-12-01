@@ -24,7 +24,7 @@
 
 ## 内容、访问与恢复
 
-发布清单逐份固定原来已在 GitHub 的 11 个公开 SEC 样本文件及其 SHA-256。镜像只保留已核验数值、申报身份、日期、会计口径、原文位置和链接。叙述及分部资料、未审阅原件和本地实验库留在原处。Apple、Microsoft、NVIDIA 和 TSM 均可从同一 UI 查询，TSM 6-K 仍为官方原文和附件入口。香港/内地无自动读取。本版本仅保留明确允许的上交所主页文字链接样本（贵州茅台、工商银行 A/H）。其他入口待适用公开链接条件核实。没有数据采购、财经媒体服务或付费模型。 [SEC 重用说明](https://www.sec.gov/about/webmaster-frequently-asked-questions) · [SEC 发布政策](https://www.sec.gov/about/privacy-information) · [上交所链接条款](https://www.sse.com.cn/home/legal/)
+发布清单固定原有 11 个公开 SEC 样本及新增的 1 份经 PO 接受试验核验的 Adobe 10-Q 文件哈希。Adobe 文件保留自动核验的报告类型、申报身份、日期、会计口径、原文锚点、XBRL 期间、币种及来源哈希；没有把新闻解读或分部信息加入公开数据。镜像只保留获准展示的已核验事实和官方链接，未审阅原件和本地实验库留在原处。公司搜索、财报读取和受限按需研究使用同一 UI；SEC 官方目录、请求缓存及按需研究仍受公共功能开关控制，当前 Fly 配置保持关闭。Apple、Microsoft、NVIDIA 和 TSM 可从同一 UI 查询，TSM 6-K 仍为官方原文和附件入口。香港/内地无自动读取。本版本仅保留明确允许的上交所主页文字链接样本（贵州茅台、工商银行 A/H）。其他入口待适用公开链接条件核实。没有数据采购、财经媒体服务或付费模型。 [SEC 重用说明](https://www.sec.gov/about/webmaster-frequently-asked-questions) · [SEC 发布政策](https://www.sec.gov/about/privacy-information) · [上交所链接条款](https://www.sse.com.cn/home/legal/)
 
 公开请求只读固定的 URL 和有限查询字段。公网入口与 Fly 测试域名都没有管理路由，带伪造身份字段的请求仍不能执行更新。后端仅信任精确 Host，跨站 Origin 被拒。Fly 标头仅用于流量分桶，需在批准后的 Fly 入口验证代理覆盖同名标头，禁止将 Fly 私网绑定当作公众访问路径。来源 IPv6 按 /64 分组，表最多 2,048 个来源，超出用共享桶。全局平稳 120 请求/分钟、突发 30，单来源 36 请求/分钟、突发 14。超额返回 429。全站共享最多 96 项内存结果，获准公开内容最多缓存 60 秒；数据源日期来自原申报和核验记录。Gunicorn 不启用访问日志，应用不记录请求体、来源 IP 或凭据。 [Fly 代理请求头](https://docs.fly.io/networking/request-headers)
 

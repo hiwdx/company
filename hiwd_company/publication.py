@@ -5,6 +5,7 @@ from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 from .catalog import ROOT, issuers
 from .domain import ACCESSION
@@ -31,9 +32,26 @@ def build(root=ROOT):
         if sha256(raw).hexdigest() != entry['sha256']:
             raise ValueError('publication_hash_mismatch')
         data = validate_dataset(json.loads(raw))
-        if (data['document']['accession'] != key or data.get('schema_version') != 2
-                or data['dataset_kind'] != 'real_official_reviewed_snapshot'):
-            raise ValueError('publication_not_reviewed')
+        basis = entry.get('publication_basis', 'reviewed_snapshot')
+        if data['document']['accession'] != key:
+            raise ValueError('publication_accession_mismatch')
+        if basis == 'reviewed_snapshot':
+            approved = (data.get('schema_version') == 2
+                        and data['dataset_kind'] == 'real_official_reviewed_snapshot')
+        elif basis == 'po_accepted_sec_pilot':
+            approved = (isinstance(entry.get('pilot_run_id'), str)
+                        and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', entry['pilot_run_id']) is not None
+                        and data.get('schema_version') == 4
+                        and data['dataset_kind'] == 'real_official_auto_verified'
+                        and data.get('acquisition_mode') == 'sec_on_demand'
+                        and data['document'].get('verification_status') == 'financials_verified'
+                        and data['document'].get('form') in ('10-K', '10-Q')
+                        and not data['document'].get('is_amendment')
+                        and bool(data.get('facts')))
+        else:
+            approved = False
+        if not approved:
+            raise ValueError('publication_basis_not_approved_for_evidence')
         # Country-agnostic public view publishes verified numerical facts and
         # original links. Local annotations, narrative and segments stay local.
         data['narrative'] = []
@@ -52,9 +70,21 @@ def build(root=ROOT):
         if not row['sources']:
             raise ValueError('unknown_exchange_link')
         navigation.append(row)
-    public_issuers = {report['issuer']['cik'] for report in reports}
-    return {'reports': reports, 'issuers': [row for row in issuers() if row['cik'] in public_issuers],
-            'navigation': navigation}
+    public_issuers = {}
+    reviewed_catalogue = {row['cik']: row for row in issuers()}
+    for report in reports:
+        issuer = report['issuer']
+        cik = issuer['cik']
+        if cik in reviewed_catalogue:
+            public_issuers[cik] = reviewed_catalogue[cik]
+            continue
+        # New pilot issuers come only from a hash-pinned, approved report.
+        # SEC-derived issuer identity and ticker are the search labels; no
+        # company-specific code or expected financial values are added here.
+        if not issuer.get('securities'):
+            raise ValueError('public_issuer_missing_security_identity')
+        public_issuers[cik] = {**issuer, 'aliases': issuer.get('aliases', [])}
+    return {'reports': reports, 'issuers': list(public_issuers.values()), 'navigation': navigation}
 
 
 def main():
