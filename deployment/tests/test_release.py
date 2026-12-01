@@ -85,3 +85,17 @@ class PublicReleaseTests(unittest.TestCase):
         public_check = workflow.index('python deployment/verify_public_release.py /tmp/company-ips.json')
         self.assertLess(resource_guard, uncordon)
         self.assertLess(uncordon, public_check)
+
+    def test_public_research_release_requires_matching_mode_and_keeps_maintenance_off(self):
+        inventory = self.inventory()
+        validate(inventory, research_mode='either')
+        with self.assertRaisesRegex(ValueError, 'match'):
+            validate(inventory, published=True, research_mode='1')
+        inventory[0]['config']['env']['HIWD_PUBLIC_RESEARCH_ENABLED'] = '1'
+        validate(inventory, research_mode='either')  # Preflight for a rollback to SEC-off.
+        validate(inventory, published=True, research_mode='1')
+        with self.assertRaisesRegex(ValueError, 'exact SEC'):
+            validate(inventory, published=True, research_mode='either')
+        inventory[0]['config']['env']['HIWD_SEC_MAINTENANCE'] = '1'
+        with self.assertRaisesRegex(ValueError, 'maintenance'):
+            validate(inventory, published=True, research_mode='1')

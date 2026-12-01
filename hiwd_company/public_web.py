@@ -19,6 +19,7 @@ from .discovery import (MAX_CACHE_BYTES, MAX_LEDGER_DB_BYTES, MAX_REPORT_DB_BYTE
 from .maintenance import BudgetedSEC, Ledger, Paused, exclusive
 from .market_navigation import search_market
 from .offline_directory import FILENAME as DIRECTORY_SNAPSHOT, load as load_directory_snapshot
+from .public_research_worker import run_public_task
 from .reader import read_model
 from .server import ASSETS
 from .store import Store, validate_dataset
@@ -34,8 +35,11 @@ class PublicResearch(Research):
     """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
     REQUEST_WINDOW_SECONDS = 195
     def __init__(self, cache_path, budget_path, user_agent, *, transport=None, clock=None,
-                 deadline_clock=monotonic):
+                 deadline_clock=monotonic, directory_snapshot=None, worker_snapshot_path=None):
+        self.cache_path = cache_path
         self.budget_path = Path(budget_path)
+        self.user_agent = user_agent
+        self.worker_snapshot_path = worker_snapshot_path
         self.deadline_clock = deadline_clock
         self.worker_lock = self.budget_path.with_name('research-worker.lock')
         self.ledger = Ledger(self.budget_path, **({'clock': clock} if clock else {}))
@@ -43,7 +47,8 @@ class PublicResearch(Research):
         client = BudgetedSEC(user_agent, self.ledger, transport=transport, soft_fail=True,
                              clock=self.deadline_clock)
         super().__init__(cache_path, client=client, **({'clock': clock} if clock else {}),
-                         cache_db_bytes=MAX_SOURCE_DB_BYTES, report_db_bytes=MAX_REPORT_DB_BYTES)
+                         cache_db_bytes=MAX_SOURCE_DB_BYTES, report_db_bytes=MAX_REPORT_DB_BYTES,
+                         directory_snapshot=directory_snapshot)
 
     def submit(self, cik, accession=None):
         if not CIK.fullmatch(cik):
@@ -55,6 +60,8 @@ class PublicResearch(Research):
             verified = self.stored_report(cik, accession) if accession else None
             if verified and verified.get('schema_version') != 3:
                 return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
+            if self.directory_snapshot and cik not in self.directory_snapshot.catalogue:
+                return {'status': 'blocked', 'reason': 'issuer_not_in_official_directory'}
             saved = self.cache.report(cik)
             if saved and self.is_fresh(saved):
                 target = accession or saved.get('latest_accession')
@@ -83,14 +90,19 @@ class PublicResearch(Research):
 
     def _run_budgeted(self, cik, accession):
         try:
-            with exclusive(self.worker_lock):
+            with exclusive(self.worker_lock) as guard:
                 if not self.ledger.active(cik):
                     return {'status': 'failed', 'reason': 'interrupted_before_start'}
-                self.source.client.set_deadline(self.deadline_clock() + self.REQUEST_WINDOW_SECONDS)
-                try:
-                    result = super().run(cik, accession)
-                finally:
-                    self.source.client.set_deadline(None)
+                if self.worker_snapshot_path:
+                    result = run_public_task(self.cache_path, self.budget_path, self.seed_store.path,
+                                             self.worker_snapshot_path, self.directory_snapshot.receipt['sha256'],
+                                             self.user_agent, cik, accession, guard.fileno())
+                else:
+                    self.source.client.set_deadline(self.deadline_clock() + self.REQUEST_WINDOW_SECONDS)
+                    try:
+                        result = super().run(cik, accession)
+                    finally:
+                        self.source.client.set_deadline(None)
                 if result.get('verification') in ('financials_verified', 'document_verified'):
                     self.ledger.succeeded(cik)
                 else:
@@ -485,6 +497,8 @@ def create_app():
     if not all(re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z0-9-]+|127\.0\.0\.1:\d{2,5}', h) for h in hosts):
         raise ValueError('invalid public host list')
     blob = artifact.read_bytes()
+    snapshot_path = directory / DIRECTORY_SNAPSHOT
+    offline_directory = load_directory_snapshot(snapshot_path)
     research = None
     if sec_enabled == '1':
         user_agent = os.environ.get('SEC_USER_AGENT')
@@ -492,11 +506,13 @@ def create_app():
             raise ValueError('SEC_USER_AGENT secret is required when public research is enabled')
         if flags != '1':
             raise ValueError('public SEC research requires the approved persistent Fly volume')
-        os.environ['HIWD_REQUIRE_PARSER_SANDBOX'] = '1'
-        ledger_dir = directory / 'maintenance'
-        ledger_dir.mkdir(mode=0o700, exist_ok=True)
-        research = PublicResearch(directory / 'sec-research.sqlite', ledger_dir / 'budget.sqlite', user_agent)
+        snapshot, error = offline_directory
+        if not error:
+            ledger_dir = directory / 'maintenance'
+            ledger_dir.mkdir(mode=0o700, exist_ok=True)
+            research = PublicResearch(directory / 'sec-research.sqlite', ledger_dir / 'budget.sqlite', user_agent,
+                                      directory_snapshot=snapshot, worker_snapshot_path=snapshot_path)
     reader = _release_reader(directory, blob, research)
     if research is None:
-        reader.offline_directory = load_directory_snapshot(directory / DIRECTORY_SNAPSHOT)
+        reader.offline_directory = offline_directory
     return PublicWeb(reader, hosts, trust_fly_proxy=flags == '1', research=research)

@@ -115,20 +115,22 @@ verified in that store returns `already_verified`. If writing the optional
 summary cache fails after a report commit, the verified report remains
 readable and appears in reports/default-reader queries.
 
-Each task has a 195-second SEC request-admission window. Requests start only
-while time remains; the HTTP timeout is capped at 12 seconds and by the
-remaining window. A response that returns after the deadline is discarded,
-and the client deadline is cleared in a `finally` block at task exit. The
-parser subprocess has its own 25-second hard timeout. Python's HTTP socket
-timeout is an inactivity timeout, not a strict total wall-clock limit for a
-slow-trickling response; this implementation therefore does not claim a hard
-end-to-end 240-second ceiling. An interrupted task reservation is recovered
-on restart, and only transactionally committed verified reports survive.
-Existing daily
-budgets remain unchanged: at most three research tasks and sixteen official
-SEC requests. The normal per-issuer cooldown is 30 minutes after an attempt
-and six hours after a verified result. No background market-wide crawl is
-performed.
+The production research path uses the verified local directory for both search
+and issuer validation. Only an explicit request via the existing report
+button can start a public research task. Each task has at most four SEC
+request attempts: submissions, at most one history page, Company Facts and
+one original filing. A missing history page leaves the coverage marked partial.
+The network admission window closes after 110 seconds. The supervising
+process terminates the worker and its parser at the 120-second wall deadline.
+Python's HTTP timeout still limits socket inactivity. The parser has its own
+25-second hard timeout and Linux isolation. An interrupted reservation is
+recovered on restart, and transactionally committed reports survive.
+
+The shared daily budgets stay at three research tasks and sixteen official
+SEC requests. The per-issuer cooldown is 30 minutes after an attempt and six
+hours after a verified result. The parent processes one public task at a time
+without a queue. The approved release and volume stay in the current region
+with the same compute size, same storage and automatic sleep behavior.
 
 SQLite `max_page_count` limits apply to each database's main file. The
 sidecar-inclusive byte counts below are observations; their sum is not a hard
@@ -179,15 +181,44 @@ files and `/data` directly before and after the single request.
 
 ## Production switch and activation boundary
 
-Both Fly configurations and the release resource guard keep
-`HIWD_PUBLIC_RESEARCH_ENABLED=0`. The feature implementation and approved
-Adobe seed do not change that setting. Opening SEC directory refresh and
-public on-demand research in production requires a separate PO decision and a
-later reviewed release. Cached issuer-directory search is available with this
-switch off once the separately verified snapshot is installed.
+Both committed Fly configurations keep `HIWD_PUBLIC_RESEARCH_ENABLED=0`.
+The existing protected release workflow can override that setting for an
+explicitly approved main SHA and verifies the resulting mode after deployment.
+Cached issuer-directory search uses the installed verified snapshot in both
+modes.
 When network research is separately enabled, requests continue to use the
 existing shared cache, daily budget, request limit, issuer cooldown, task
 deduplication, failure backoff, storage caps, and automatic machine sleep.
 
 No credentials are stored in GitHub. No paid services or Cloudflare services
 are introduced.
+
+### Scope of the next PO approval
+
+1. After PM review of this product change, approve a window to enable
+   public research on the existing app. Record the approved main SHA in the
+   repository variable `HIWD_PUBLIC_SEC_RESEARCH_APPROVED_SHA`. Dispatch the
+   existing release workflow with that exact `reviewed_sha` and
+   `public_sec_research=true`, then approve the `public-alpha` environment.
+   GitHub checks both main CI workflows, the exact SHA and the PO approval.
+   The maintenance switch stays off.
+2. Authorize the SEC User-Agent contact for recurring public research. Store
+   it in the existing app's protected configuration, never in report evidence,
+   release artifacts or source code. Preflight the installed directory, both
+   main CI checks, the shared ledger, projected cost and rollback access.
+3. In the approved window, start one new 10-K or 10-Q using the existing
+   report button. The first acceptance task gets up to four request attempts
+   and 120 seconds. Verify accession, periods, units and original anchors.
+   Open the same report again and confirm that the ledger shows zero additional
+   requests. Check a published seed report, exhaustion behavior and automatic
+   sleep on the same machine.
+4. Close the window by clearing the research SHA variable and dispatching
+   the same reviewed SHA with `public_sec_research=false` through the usual
+   manual approval. Leave the
+   directory snapshot, published seed, verified research database and ledger
+   intact. On 403 or 429, the persistent stop blocks further SEC requests even
+   after restart. Close the window immediately if source validation, budget,
+   availability or the existing monthly cost threshold fails. Expand coverage
+   gradually with the existing 3 annual plus 4 interim plan once PO accepts
+   the results. Continued public availability of research needs an explicit
+   decision after that first window.

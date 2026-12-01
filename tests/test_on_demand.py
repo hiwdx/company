@@ -8,12 +8,14 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from threading import Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.request import Request
 
 from hiwd_company.auto_facts import extract
 from hiwd_company.discovery import Cache, Research, Source, SourceUnavailable, directory, query_directory
@@ -27,6 +29,8 @@ from hiwd_company.store import Store, validate_dataset
 from hiwd_company.public_web import PublicResearch, PublicWeb, Reader, _release_reader, create_app
 from hiwd_company.publication import build
 from hiwd_company.maintenance import BudgetedSEC, Ledger
+from hiwd_company.offline_directory import export_snapshot, load
+from hiwd_company.public_research_worker import UPSTREAM_REQUESTS
 
 CIK = '0000001001'
 ACC = '0000001001-26-000002'
@@ -284,6 +288,67 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertGreater(usage['source_cache_bytes'], 0)
             self.assertGreater(usage['report_store_bytes'], 0)
             recovered.close()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'production parser isolation requires Linux')
+    def test_supervised_public_worker_reuses_offline_directory_and_commits_under_process_isolation(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            cache_path, budget_path = root / 'sources.sqlite', root / 'budget.sqlite'
+            cache = Cache(cache_path)
+            snapshot_path = root / 'sec-directory.snapshot.json'
+            observed = datetime.now(timezone.utc).isoformat()
+            transport = self.offline_transport()
+            archive = f"https://www.sec.gov/Archives/edgar/data/{int(CIK)}/{ACC.replace('-', '')}/{FILING['primaryDocument']}"
+            urls = (DIRECTORY_URL, f'https://data.sec.gov/submissions/CIK{CIK}.json',
+                    f'https://data.sec.gov/api/xbrl/companyfacts/CIK{CIK}.json', archive)
+            for url in urls:
+                response = transport.open(Request(url), 1)
+                raw = response.read()
+                receipt = {'url': url, 'observed_at': observed, 'server_date': response.headers['Date'],
+                           'sha256': sha256(raw).hexdigest(), 'bytes': len(raw), 'status': 'ok',
+                           'http_status': 200, 'mime': response.headers['Content-Type']}
+                cache.remember(raw, receipt)
+                if url == DIRECTORY_URL:
+                    export_snapshot(cache_path, receipt['sha256'], snapshot_path)
+            snapshot, error = load(snapshot_path)
+            self.assertIsNone(error)
+            with cache.connect() as db:
+                db.execute('DELETE FROM source_cache WHERE url=?', (DIRECTORY_URL,))
+            research = PublicResearch(cache_path, budget_path, 'hiwd company test ops@example.invalid',
+                                      directory_snapshot=snapshot, worker_snapshot_path=snapshot_path)
+            self.addCleanup(research.close)
+            app = PublicWeb(Reader(build(), Store(root / 'published.sqlite'), research),
+                            ('company.hiwd.com',), research=research)
+            # Admit below the shared cap and exhaust it before the child starts.
+            # A regression that tries any upstream request is then blocked by SQLite before transport.
+            research.ledger.reserve(cik=CIK, public=True)
+            from hiwd_company.maintenance import REQUESTS_PER_DAY
+            for _ in range(REQUESTS_PER_DAY):
+                research.ledger.reserve()
+            self.assertEqual(self.response_app(app, '/api/search', query={'q': 'ZZQQ'})[1]['scope'],
+                             'sec_directory')
+            self.assertEqual(research.submit('0000009999')['reason'], 'issuer_not_in_official_directory')
+            result = research._run_budgeted(CIK, ACC)
+            self.assertEqual(result.get('verification'), 'financials_verified', result)
+            self.assertFalse(research.ledger.active(CIK))
+            self.assertEqual(self.response_app(app, '/api/reader', query={'cik': CIK})[0], 200)
+            self.assertEqual(research.submit(CIK, ACC)['status'], 'already_verified')
+            with research.ledger.connection() as db:
+                self.assertEqual(db.execute('SELECT tasks, requests FROM spend').fetchone(),
+                                 (1, REQUESTS_PER_DAY))
+
+    def test_per_task_budget_stops_before_fifth_transport_or_ledger_charge(self):
+        with tempfile.TemporaryDirectory() as root, patch('hiwd_company.sec.time.sleep'):
+            ledger = Ledger(Path(root) / 'budget.sqlite')
+            transport = self.offline_transport()
+            client = BudgetedSEC('hiwd company test ops@example.invalid', ledger, transport=transport,
+                                 task_request_limit=UPSTREAM_REQUESTS)
+            for _ in range(UPSTREAM_REQUESTS):
+                self.assertEqual(client.get(DIRECTORY_URL).status, 'ok')
+            self.assertEqual(client.get(DIRECTORY_URL).status, 'task_request_budget')
+            self.assertEqual(len(transport.calls), UPSTREAM_REQUESTS)
+            with ledger.connection() as db:
+                self.assertEqual(db.execute('SELECT requests FROM spend').fetchone()[0], UPSTREAM_REQUESTS)
 
     def test_deadline_drops_late_responses_and_client_can_be_reused(self):
         class Clock:

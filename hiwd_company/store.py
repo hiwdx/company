@@ -70,9 +70,12 @@ def validate_dataset(data):
 
 
 class Store:
-    def __init__(self, path, *, max_bytes=None):
+    def __init__(self, path, *, max_bytes=None, read_only=False):
         self.path = Path(path)
         self.max_bytes = max_bytes
+        self.read_only = read_only
+        if read_only:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.executescript("""
@@ -109,6 +112,8 @@ class Store:
                         self._put(db, old)
 
     def connect(self):
+        if self.read_only:
+            return sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
         db = sqlite3.connect(self.path)
         db.execute('PRAGMA foreign_keys=ON')
         if self.max_bytes:

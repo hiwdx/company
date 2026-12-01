@@ -229,7 +229,7 @@ class Source:
 
 class Research:
     def __init__(self, db, *, user_agent=None, client=None, clock=now, cache_db_bytes=MAX_SOURCE_DB_BYTES,
-                 report_db_bytes=None):
+                 report_db_bytes=None, directory_snapshot=None):
         self.cache = Cache(db, max_db_bytes=cache_db_bytes, clock=clock)
         self.store = Store(str(db) + '.reports.sqlite', max_bytes=report_db_bytes)
         self.source = Source(self.cache, client or (SECClient(user_agent) if user_agent else None), clock)
@@ -238,6 +238,7 @@ class Research:
         self.tasks = {}
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sec-demand')
         self._catalog = None
+        self.directory_snapshot = directory_snapshot
         # The public release seed is a separately rebuilt, hash-pinned store.
         # It is overlaid at read time so a release rollback cannot leak rows
         # from a previous seed into the durable on-demand report database.
@@ -266,6 +267,8 @@ class Research:
         self.pool.shutdown(wait=True)
 
     def catalog(self):
+        if self.directory_snapshot is not None:
+            return self.directory_snapshot.catalogue, self.directory_snapshot.source_receipt()
         raw, receipt = self.source.fetch(DIRECTORY_URL, ttl=DIRECTORY_TTL, stale=True)
         if not self._catalog or self._catalog[0] != receipt['sha256']:
             self._catalog = (receipt['sha256'], directory(json.loads(raw)))

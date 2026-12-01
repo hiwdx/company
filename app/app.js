@@ -199,7 +199,7 @@ function selectIssuer(issuer, accession, official = false) {
   $('provenance-mode').textContent = '正在核对报告来源。';
   $('report').replaceChildren(el('option', '', '正在查找报告'));
   $('report').disabled = true;
-  if (official && !issuer.has_reviewed_snapshot) startResearch(accession);
+  if (!published && official && !issuer.has_reviewed_snapshot) startResearch(accession);
   else loadReports(accession);
 }
 
@@ -365,8 +365,8 @@ function researchSummary(info) {
 
 async function waitForResearch(cikValue, accession, id) {
   let result = await request('/api/research', {}, {cik: cikValue, ...(accession ? {accession} : {})});
-  for (let checks = 0; result.status === 'pending' && checks < 150 && id === loadID; checks++) {
-    await new Promise(resolve => setTimeout(resolve, 1200));
+  for (let checks = 0; result.status === 'pending' && checks < 65 && id === loadID; checks++) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
     if (id === loadID) result = await request('/api/research', {cik: cikValue});
   }
   return result;
@@ -613,8 +613,14 @@ async function initialize() {
     }
     const initialCik = initial.get('cik');
     if (initialCik) {
-      const saved = await request('/api/research', {cik: initialCik});
-      if (!cik && !navigationMode && saved.issuer) {
+      let saved;
+      try {
+        saved = await request('/api/research', {cik: initialCik});
+      } catch (error) {
+        // The published report route remains available with research disabled.
+        if (!published || error.message !== 'not_found') throw error;
+      }
+      if (!cik && !navigationMode && saved?.issuer) {
         selectIssuer(saved.issuer, initial.get('report'), false);
         researchInfo = saved;
         $('research-action').hidden = false;

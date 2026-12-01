@@ -1,7 +1,7 @@
 """Fail closed if a release would target anything but the approved Company resources."""
+import argparse
 import json
 from pathlib import Path
-import sys
 
 
 MACHINE = '891165dc674048'
@@ -9,7 +9,7 @@ VOLUME = 'vol_40oyy26ggn7zlon4'
 HOSTS = {'company.hiwd.com', 'hiwd-company-alpha.fly.dev'}
 
 
-def validate(inventory, published=False):
+def validate(inventory, published=False, research_mode='0'):
     def require(ok, message):
         if not ok:
             raise ValueError(message)
@@ -26,9 +26,12 @@ def validate(inventory, published=False):
     mount = mounts[0]
     require(mount.get('volume') == VOLUME and mount.get('path') == '/data'
             and mount.get('size_gb') == 2 and mount.get('encrypted') is True, 'Volume identity/size changed')
-    require(config['env'].get('HIWD_SEC_MAINTENANCE') == '0', 'SEC must remain disabled')
-    require(config['env'].get('HIWD_PUBLIC_RESEARCH_ENABLED', '0') == '0',
-            'Public SEC research requires a separate explicit release decision')
+    require(config['env'].get('HIWD_SEC_MAINTENANCE') == '0', 'Operator SEC maintenance must remain disabled')
+    require(research_mode in ('0', '1', 'either') and (not published or research_mode != 'either'),
+            'Published resource verification requires an exact SEC research mode')
+    allowed_modes = {'0', '1'} if research_mode == 'either' else {research_mode}
+    require(config['env'].get('HIWD_PUBLIC_RESEARCH_ENABLED', '0') in allowed_modes,
+            'The public SEC research setting does not match the approved release')
     if published:
         require(set(config['env'].get('HIWD_PUBLIC_HOSTS', '').split(',')) == HOSTS, 'Public hosts changed')
         services = config.get('services', [])
@@ -41,5 +44,10 @@ def validate(inventory, published=False):
 
 
 if __name__ == '__main__':
-    validate(json.loads(Path(sys.argv[1]).read_text()), published='--published' in sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('inventory', type=Path)
+    parser.add_argument('--published', action='store_true')
+    parser.add_argument('--research-mode', choices=('0', '1', 'either'), default='0')
+    args = parser.parse_args()
+    validate(json.loads(args.inventory.read_text()), published=args.published, research_mode=args.research_mode)
     print('Approved Company Machine, size and original encrypted volume verified.')

@@ -36,6 +36,10 @@ class RequestDeadlineExceeded(Exception):
     pass
 
 
+class TaskRequestLimitExceeded(Exception):
+    pass
+
+
 class Ledger:
     def __init__(self, path, clock=lambda: datetime.now(timezone.utc), *, max_bytes=MAX_LEDGER_DB_BYTES):
         self.path, self.clock, self.max_bytes = Path(path), clock, max_bytes
@@ -238,7 +242,7 @@ class SECTransport(HTTPSHandler):
 
 class BudgetedSEC(SECClient):
     def __init__(self, contact, ledger, *, transport=None, soft_fail=False, clock=monotonic,
-                 pilot_id=None, pilot_limit=5):
+                 pilot_id=None, pilot_limit=5, task_request_limit=None):
         self.ledger = ledger
         self.deadline = None
         self.soft_fail = soft_fail
@@ -246,6 +250,7 @@ class BudgetedSEC(SECClient):
         self.pilot_id = pilot_id
         self.pilot_limit = pilot_limit
         self._reservation = None
+        self._requests = 0
         transport = transport or build_opener(ProxyHandler({}), SECTransport(), NoRedirect())
 
         class ReservedOpener:
@@ -253,8 +258,11 @@ class BudgetedSEC(SECClient):
                 remaining = (self.deadline - self.clock()) if self.deadline is not None else None
                 if remaining is not None and remaining <= 0:
                     raise RequestDeadlineExceeded
+                if task_request_limit is not None and self._requests >= task_request_limit:
+                    raise TaskRequestLimitExceeded
                 self._reservation = ledger.reserve(pilot_id=self.pilot_id, pilot_limit=self.pilot_limit,
                                                    request_url=request.full_url if self.pilot_id else None)
+                self._requests += 1
                 limit = min(12, timeout, remaining) if remaining is not None else min(12, timeout)
                 return transport.open(request, timeout=limit)
         super().__init__(contact, ReservedOpener())
@@ -285,6 +293,9 @@ class BudgetedSEC(SECClient):
             result = SourceResult('task_deadline')
             self._record_pilot_failure(result, started)
             return result
+        except TaskRequestLimitExceeded:
+            from .sec import SourceResult
+            return SourceResult('task_request_budget')
         except Paused as exc:
             if not self.soft_fail:
                 raise
@@ -319,7 +330,7 @@ def exclusive(path):
             fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Paused('maintenance_worker_busy') from exc
-        yield
+        yield fp
 
 
 def timeout(_sig, _frame):
