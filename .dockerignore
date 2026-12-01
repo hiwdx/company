@@ -9,6 +9,9 @@
 !data/market-navigation.json
 !data/reports/
 !data/reports/*.json
+!docs/
+!docs/evidence/
+!docs/evidence/*.json
 !deployment/
 !deployment/publication.json
 !deployment/start-public.sh
