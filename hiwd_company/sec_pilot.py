@@ -113,13 +113,13 @@ def _kill_process_group(process):
         raise PilotFailure('pilot_worker_shutdown_timeout') from exc
 
 
-def _run_child(arguments, *, input_bytes=b'', deadline, env=None):
+def _run_child(arguments, *, input_bytes=b'', deadline, env=None, pass_fds=()):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('pilot_deadline')
     process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, start_new_session=True,
-                               cwd=Path(__file__).resolve().parents[1], env=env)
+                               cwd=Path(__file__).resolve().parents[1], env=env, pass_fds=pass_fds)
     try:
         output, _ = process.communicate(input=input_bytes, timeout=remaining)
     except subprocess.TimeoutExpired as exc:

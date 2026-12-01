@@ -40,11 +40,15 @@ class Snapshot:
             raise ValueError('invalid_sec_directory_scope')
         self.catalogue = directory(payload)
         self.clock = clock
+        self.receipt = dict(receipt)
+
+    def source_receipt(self):
+        return {**self.receipt, 'cache': 'stale' if self.clock() - self.observed_at >= DIRECTORY_TTL else 'fresh'}
 
     def search(self, query):
         return query_directory(self.catalogue, query), {
             'date': self.date,
-            'cache': 'stale' if self.clock() - self.observed_at >= DIRECTORY_TTL else 'fresh',
+            'cache': self.source_receipt()['cache'],
         }
 
 

@@ -1,6 +1,7 @@
 """Immutable reviewed filings with transactional logical report heads."""
 from datetime import date
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -69,10 +70,24 @@ def validate_dataset(data):
     return data
 
 
+def public_research_evidence(data):
+    doc = data['document']
+    return (data.get('schema_version') == 4
+            and data.get('dataset_kind') == 'real_official_auto_verified'
+            and data.get('acquisition_mode') == 'sec_on_demand'
+            and doc['form'] in ('10-K', '10-Q')
+            and not doc.get('is_amendment')
+            and doc.get('verification_status') == 'financials_verified'
+            and bool(data['facts']))
+
+
 class Store:
-    def __init__(self, path, *, max_bytes=None):
+    def __init__(self, path, *, max_bytes=None, read_only=False):
         self.path = Path(path)
         self.max_bytes = max_bytes
+        self.read_only = read_only
+        if read_only:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.executescript("""
@@ -95,6 +110,11 @@ class Store:
                     cik TEXT NOT NULL, report_key TEXT NOT NULL, accession TEXT NOT NULL, sha TEXT NOT NULL,
                     PRIMARY KEY (cik, report_key),
                     FOREIGN KEY (cik, accession, sha) REFERENCES report_versions(cik, accession, sha));
+                CREATE TABLE IF NOT EXISTS public_report_approvals (
+                    cik TEXT NOT NULL, accession TEXT NOT NULL, sha TEXT NOT NULL,
+                    payload_sha TEXT NOT NULL, authorization_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (cik, accession),
+                    FOREIGN KEY (cik, accession, sha) REFERENCES report_versions(cik, accession, sha));
             """)
             self.quarantine_legacy_amendments(db)
             old_tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('versions','active')").fetchone()[0]
@@ -109,6 +129,8 @@ class Store:
                         self._put(db, old)
 
     def connect(self):
+        if self.read_only:
+            return sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
         db = sqlite3.connect(self.path)
         db.execute('PRAGMA foreign_keys=ON')
         if self.max_bytes:
@@ -121,13 +143,52 @@ class Store:
         return sum(Path(str(self.path) + suffix).stat().st_size
                    for suffix in ('', '-wal', '-shm', '-journal') if Path(str(self.path) + suffix).exists())
 
-    def put(self, data, supersedes=None, *, seed=False):
+    def put(self, data, supersedes=None, *, seed=False, public_window=None):
         validate_dataset(data)
         if data['document']['form'].endswith('/A'):
             raise EvidenceError('amendment_requires_review')
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            return self._put(db, data, supersedes, seed)
+            status = self._put(db, data, supersedes, seed)
+            if public_window:
+                doc, cik = data['document'], data['issuer']['cik']
+                if (not public_research_evidence(data) or seed or supersedes or cik != public_window.cik
+                        or (public_window.accession and doc['accession'] != public_window.accession)):
+                    raise EvidenceError('report_outside_public_authorization')
+                key = (cik, doc['accession'], doc['original_sha256'])
+                payload = db.execute('SELECT payload FROM report_versions WHERE cik=? AND accession=? AND sha=?',
+                                     key).fetchone()[0]
+                if json.loads(payload) != data:
+                    raise EvidenceError('public_evidence_does_not_match_stored_version')
+                db.execute('INSERT INTO public_report_approvals VALUES(?,?,?,?,?)',
+                           (*key, sha256(payload.encode()).hexdigest(), public_window.authorization_id))
+            return status
+
+    def public_reports(self, cik=None):
+        """Read only exact approved versions, even when all SEC access is disabled."""
+        if not self.path.is_file():
+            return []
+        with closing(self.connect()) as db, db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_report_approvals'").fetchone():
+                return []
+            rows = db.execute('''SELECT a.cik,a.accession,a.sha,a.payload_sha,v.payload
+                                 FROM public_report_approvals a
+                                 JOIN report_versions v USING(cik,accession,sha)
+                                 WHERE (? IS NULL OR a.cik=?)
+                                 ORDER BY v.report_end DESC, v.published_on DESC''', (cik, cik))
+            approved = []
+            for issuer, accession, sha, digest, payload in rows:
+                try:
+                    if sha256(payload.encode()).hexdigest() != digest:
+                        continue
+                    data = validate_dataset(json.loads(payload))
+                    doc = data['document']
+                    if ((data['issuer']['cik'], doc['accession'], doc['original_sha256']) == (issuer, accession, sha)
+                            and public_research_evidence(data)):
+                        approved.append(data)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            return approved
 
     def _put(self, db, data, supersedes=None, seed=False):
         validate_dataset(data)
