@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "decision": "po_approved_publication",
+  "approved_on": "2026-12-01",
+  "authority": "Product Owner instruction in the project conversation",
+  "instruction": "将已经核验的 Adobe 财报安全纳入公开阅读器，不重复请求 SEC。",
+  "report": {
+    "accession": "0000796343-26-000156",
+    "file_sha256": "7d6be2f6568769f988b87d9b4e5d65fc7fc96959362534176f6021dc0714a35b",
+    "original_sha256": "2e8dcc782c34e0b6ce8b194738ffe111706c05acf4877b7ee48fae2d732ae537"
+  },
+  "pilot": {
+    "run_id": "issue23-adbe-once",
+    "acceptance_record": "https://github.com/hiwdx/company/issues/23#issuecomment-7306782073",
+    "pm_acceptance_record": "https://github.com/hiwdx/company/issues/23#issuecomment-7307562816",
+    "pm_acceptance_scope": "PM accepted the reported pilot result; the review states it did not independently read the Fly database or SEC original."
+  }
+}

@@ -2,19 +2,21 @@
 
 ## Scope and current support
 
-The public reader can search the official SEC issuer directory, verify a
-candidate against its submissions record, and request one filing at a time.
-No issuer-specific configuration, paid data provider, or paid model is used.
-Only facts accepted by the existing original-document and company-facts
-verification pipeline are stored as readable financial facts. Unverified
-filings remain linked to their official source.
+The existing gated research path can search the official SEC issuer directory,
+verify a candidate against its submissions record, and request one filing at
+a time. No issuer-specific configuration, paid data provider, or paid model is
+used. Only facts accepted by the original-document and Company Facts
+verification pipeline become readable financial facts. Unverified filings
+remain linked to their official source.
 
-The SEC directory result is cached in the shared SQLite source cache. Search
-uses that cached official name, ticker, and exchange data while it is fresh;
-an expired or absent directory may refresh only when the approved public SEC
-research switch is enabled. In the current release configurations that switch
-remains `0`. The code in this change does not enable public SEC requests or
-change either Fly configuration.
+**Read-only search of a previously cached SEC directory is not implemented
+when public SEC research is disabled.** With the current Fly flag at `0`,
+`/api/search` searches only the reviewed seed issuers; it does not open the SEC
+cache. Directory lookup is still coupled to `HIWD_PUBLIC_RESEARCH_ENABLED`.
+Decoupling cache-only directory reads from SEC networking is explicitly
+deferred to the next independent PR. Do not describe that capability as live
+or completed by this change. An expired or missing directory can contact SEC
+only after the separate public research switch is enabled and approved.
 
 Automated numeric extraction currently supports 10-K and 10-Q only. The
 acquisition plan lists the latest three annual filings and latest four
@@ -30,15 +32,17 @@ remain official-source navigation until separate adapters and reconciliation
 tests are reviewed. Therefore, the 3 annual + 4 interim target is a staged
 coverage plan, not a claim that seven reports are automatically materialized.
 
-Adobe now has one published, hash-pinned 10-Q from the accepted Issue #23
-pilot. Its six financial measures and comparative values remain in the
-original verified schema, with SEC anchors, periods, currency, taxonomy,
-source hash, and Company Facts receipt. Publication strips narrative text and
-segment figures; the manifest identifies this single item as a PO-accepted
-pilot. This is one available report, not a claim that Adobe's 3 annual and 4
-interim report targets are complete. The existing per-filing acquisition plan
-continues to discover those targets and fetch at most one selected filing in
-a user-requested task.
+The candidate release artifact contains one Adobe 10-Q from the accepted
+Issue #23 pilot. Its six financial measures and comparative values remain in
+the verified schema, with SEC anchors, periods, currency, taxonomy, source
+hash, and Company Facts receipt. Publication strips narrative text and
+segment figures. A separate, hash-pinned PO authorization record binds the
+public-release instruction to this exact report file, source-document SHA,
+pilot run ID, pilot evidence comment, and PM acceptance comment. PM acceptance
+of the reported pilot is not represented as an independent reading of the
+Fly database or SEC original. This remains one report, not complete Adobe
+history. The 3 annual / 4 interim acquisition plan is unchanged and fetches
+at most one selected filing in a user-requested task.
 
 For supported forms, SEC submissions metadata and the canonical filing are
 rechecked before extraction. The parser runs in a separate no-network process;
@@ -149,7 +153,9 @@ Both Fly configurations and the release resource guard keep
 `HIWD_PUBLIC_RESEARCH_ENABLED=0`. The feature implementation and approved
 Adobe seed do not change that setting. Opening SEC directory refresh and
 public on-demand research in production requires a separate PO decision and a
-later reviewed release. When enabled, those requests continue to use the
+later reviewed release. Cache-only official directory search is a separate,
+deferred change; enabling it would not enable SEC requests or research POSTs.
+When network research is separately enabled, requests continue to use the
 existing shared cache, daily budget, request limit, issuer cooldown, task
 deduplication, failure backoff, storage caps, and automatic machine sleep.
 

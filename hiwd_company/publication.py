@@ -5,6 +5,7 @@ from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
 
 from .catalog import ROOT, issuers
@@ -38,9 +39,51 @@ def build(root=ROOT):
         if basis == 'reviewed_snapshot':
             approved = (data.get('schema_version') == 2
                         and data['dataset_kind'] == 'real_official_reviewed_snapshot')
-        elif basis == 'po_accepted_sec_pilot':
-            approved = (isinstance(entry.get('pilot_run_id'), str)
-                        and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', entry['pilot_run_id']) is not None
+        elif basis == 'po_approved_sec_pilot':
+            approval_ref = entry.get('publication_approval', {})
+            if not isinstance(approval_ref, dict):
+                approval_ref = {}
+            approval_name = approval_ref.get('path', '')
+            approval_rel = PurePosixPath(approval_name) if isinstance(approval_name, str) else PurePosixPath('')
+            approval_path = (root / Path(*approval_rel.parts)).resolve()
+            approval_path_valid = (bool(approval_rel.parts) and not approval_rel.is_absolute()
+                                   and '..' not in approval_rel.parts
+                                   and approval_path.is_relative_to(root.resolve()))
+            try:
+                if not approval_path_valid:
+                    raise OSError('invalid_approval_record_path')
+                approval_raw = approval_path.read_bytes()
+                approval = json.loads(approval_raw)
+            except (OSError, ValueError, TypeError):
+                approval_raw, approval = b'', {}
+            if not isinstance(approval, dict):
+                approval = {}
+            report_approval = approval.get('report', {})
+            pilot_approval = approval.get('pilot', {})
+            if not isinstance(report_approval, dict):
+                report_approval = {}
+            if not isinstance(pilot_approval, dict):
+                pilot_approval = {}
+            approval_valid = (
+                approval_path_valid
+                and sha256(approval_raw).hexdigest() == approval_ref.get('sha256')
+                and approval.get('schema') == 1
+                and approval.get('decision') == 'po_approved_publication'
+                and approval.get('authority') == 'Product Owner instruction in the project conversation'
+                and approval.get('instruction') == '将已经核验的 Adobe 财报安全纳入公开阅读器，不重复请求 SEC。'
+                and approval.get('approved_on') == entry['reviewed_on']
+                and report_approval.get('accession') == key
+                and report_approval.get('file_sha256') == sha256(raw).hexdigest() == entry['sha256']
+                and report_approval.get('original_sha256') == data['document'].get('original_sha256')
+                and isinstance(entry.get('pilot_run_id'), str)
+                and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', entry['pilot_run_id']) is not None
+                and pilot_approval.get('run_id') == entry['pilot_run_id']
+                and re.fullmatch(r'https://github\.com/hiwdx/company/issues/23#issuecomment-\d+',
+                                 pilot_approval.get('acceptance_record', '')) is not None
+                and re.fullmatch(r'https://github\.com/hiwdx/company/issues/23#issuecomment-\d+',
+                                 pilot_approval.get('pm_acceptance_record', '')) is not None
+                and bool(pilot_approval.get('pm_acceptance_scope')))
+            approved = (approval_valid
                         and data.get('schema_version') == 4
                         and data['dataset_kind'] == 'real_official_auto_verified'
                         and data.get('acquisition_mode') == 'sec_on_demand'

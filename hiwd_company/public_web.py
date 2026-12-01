@@ -51,6 +51,9 @@ class PublicResearch(Research):
             current = self.tasks.get(cik)
             if current is not None and not current.done():
                 return {'status': 'pending'}
+            verified = self.stored_report(cik, accession) if accession else None
+            if verified and verified.get('schema_version') != 3:
+                return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
             saved = self.cache.report(cik)
             if saved and self.is_fresh(saved):
                 target = accession or saved.get('latest_accession')
@@ -61,9 +64,6 @@ class PublicResearch(Research):
                     return saved
             # An explicit accession is a read/reuse request. No accession is a
             # controlled discovery refresh, even if older verified reports exist.
-            verified = self.stored_report(cik, accession) if accession else None
-            if verified and verified.get('schema_version') != 3:
-                return {'status': 'already_verified', 'accession': verified['document']['accession'], 'cik': cik}
             if any(not task.done() for task in self.tasks.values()):
                 return {'status': 'busy'}
             try:
@@ -181,6 +181,35 @@ class Reader:
             self.reports[key[0]][key[1]] = verified
         self.default = '0000320193' if '0000320193' in self.reports else sorted(allowed)[0]
 
+    def readable_reports(self, cik):
+        """Return active seed reports plus dynamic accessions absent from that seed."""
+        reports = dict(self.reports.get(cik, {}))
+        if not self.research:
+            return reports
+        for record in self.research.stored_reports(cik):
+            accession = record['accession']
+            if accession in reports:
+                continue
+            data = self.research.store.read(cik, accession, record.get('sha256'))
+            if data and data.get('schema_version') != 3:
+                reports[accession] = data
+        return reports
+
+    def read_report(self, cik, accession=None, version=None):
+        """Resolve one report consistently: current seed first, then dynamic store."""
+        seeded = self.reports.get(cik, {})
+        if accession:
+            if accession in seeded:
+                data = seeded[accession]
+                return data if not version or data['document']['original_sha256'] == version else None
+            if self.research:
+                return self.research.store.read(cik, accession, version)
+            return self.store.read(cik, accession, version)
+        reports = self.readable_reports(cik)
+        return max(reports.values(), key=lambda row: (
+            row['document']['form'] != '6-K', row['document']['report_end'],
+            row['document']['published_on']), default=None)
+
     @lru_cache(maxsize=96)
     def output(self, path, params):
         q = dict(params)
@@ -221,34 +250,31 @@ class Reader:
                 or (version is not None and (not accession or not SHA.fullmatch(version)))
                 or unit not in ('hundred_millions', 'millions')):
             return 400, {'status': 'invalid_query'}
-        reports = self.reports.get(cik or self.default, {})
+        target_cik = cik or self.default
         if path == '/api/reports':
-            rows = [Store.report_record(row) for row in reports.values()]
+            rows = [Store.report_record(row) for row in self.readable_reports(target_cik).values()]
             if self.research:
                 from .server import list_reports
-                rows = list_reports(self.store, self.research, cik)
+                rows = list_reports(self.store, self.research, target_cik)
             return 200, {'reports': sorted(rows, key=lambda row: (row.get('form') != '6-K',
                                                                   row.get('report_end', ''),
                                                                   row.get('published_on', '')), reverse=True)}
-        data = reports.get(accession) if accession else max(
-            reports.values(), key=lambda row: (row['document']['form'] != '6-K',
-                                                row['document']['report_end'],
-                                                row['document']['published_on']), default=None)
-        if self.research and cik:
-            stored = self.research.store.read(cik, accession, version)
-            if stored and stored.get('schema_version') == 3:
-                stored = None
-            if accession:
-                data = stored or reports.get(accession)
-            elif stored:
-                candidates = [row for row in reports.values()
-                              if row.get('document', {}).get('verification_status')
-                              in ('financials_verified', 'document_verified')]
-                candidates.append(stored)
-                data = max(candidates, key=lambda row: (row['document']['report_end'],
-                                                        row['document']['published_on']), default=None)
+        seeded = self.reports.get(target_cik, {}).get(accession) if accession else None
+        seed_version_mismatch = bool(seeded and version and
+                                     seeded['document']['original_sha256'] != version)
+        data = self.read_report(target_cik, accession, version)
+        needs_review = data and data.get('schema_version') == 3
+        if needs_review:
+            data = None
         if data is None or (version and data['document']['original_sha256'] != version):
-            return 404, {'status': 'not_found'}
+            if needs_review and accession:
+                return 409, {'status': 'needs_semantic_review'}
+            if seed_version_mismatch:
+                return 404, {'status': 'not_found'}
+            if self.research and self.research.cache.report(target_cik):
+                return 409, {'status': 'report_not_verified'}
+            known = any(issuer['cik'] == target_cik for issuer in self.issuers)
+            return 404, {'status': 'not_found' if known else 'unsupported'}
         return 200, read_model(data, '1000000' if unit == 'millions' else '100000000')
 
 

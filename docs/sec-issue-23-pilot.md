@@ -36,7 +36,10 @@ The evidence summary is written to
 consumed and cannot be restarted under the same one-shot run ID.
 
 Public research stayed disabled throughout the pilot. The verified filing was
-initially kept outside the public reader. After PM acceptance, the next
-product change adds this exact hash-pinned report to the public release seed;
-the report remains distinguishable as an accepted automatically verified
-pilot, and that publication does not enable public SEC requests.
+initially kept outside the public reader. PM later accepted the reported pilot
+result in Issue #23 and explicitly stated that this was not an independent
+read of the Fly database or SEC original. A separate PO instruction authorizes
+publication of the single report; its accession, report-file SHA, original
+document SHA, pilot run ID, pilot evidence comment, and PM acceptance comment
+are bound in `docs/evidence/adbe-publication-approval.json`. This approval does
+not enable public SEC requests or authorize deployment.

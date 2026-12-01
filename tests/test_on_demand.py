@@ -1,5 +1,6 @@
 """Offline fixtures for the on-demand flow. Real filings are checked separately."""
 from datetime import datetime, timedelta, timezone
+import copy
 from io import BytesIO
 from hashlib import sha256
 from http.client import HTTPConnection
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 from threading import Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -22,7 +24,7 @@ from hiwd_company.parse_worker import parse_in_worker
 from hiwd_company.sec import DIRECTORY_URL, SourceResult
 from hiwd_company.server import handler_for
 from hiwd_company.store import Store, validate_dataset
-from hiwd_company.public_web import PublicResearch, PublicWeb, Reader, create_app
+from hiwd_company.public_web import PublicResearch, PublicWeb, Reader, _release_reader, create_app
 from hiwd_company.publication import build
 from hiwd_company.maintenance import BudgetedSEC, Ledger
 
@@ -333,8 +335,6 @@ class PublicSECResearchE2ETests(unittest.TestCase):
                 research.close()
 
     def test_published_seed_isolated_across_release_replace_delete_and_rollback(self):
-        import copy
-
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             artifact_a = build()
@@ -404,6 +404,109 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertNotEqual(reader_a_again.store.read(apple_cik, current_accession)['document'].get('label'),
                                 'release B test variant')
             self.assertEqual([p.name for p in root.glob('published*.sqlite')], ['published.sqlite'])
+
+    def test_active_release_version_wins_all_reads_and_research_reuse_then_rolls_back(self):
+        accession = '0000796343-26-000156'
+        cik = '0000796343'
+        original_sha, dynamic_sha, release_b_sha = '2e8dcc782c34e0b6ce8b194738ffe111706c05acf4877b7ee48fae2d732ae537', 'f' * 64, 'b' * 64
+
+        def variant(catalogue, digest, label):
+            target = next(row for row in catalogue['reports'] if row['document']['accession'] == accession)
+            target['document']['original_sha256'] = digest
+            target['document']['label'] = label
+            for fact in target['facts']:
+                fact['original_sha256'] = digest
+            return target
+
+        class NoNetwork:
+            def __init__(self): self.calls = []
+            def open(self, request, timeout):
+                self.calls.append(request.full_url)
+                raise AssertionError('verified report reads must not access SEC')
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            transport = NoNetwork()
+            research = PublicResearch(root / 'sec.sqlite', root / 'budget.sqlite',
+                                      'hiwd company test ops@example.invalid', transport=transport)
+            try:
+                artifact_a = build()
+                seed_a = next(row for row in artifact_a['reports'] if row['document']['accession'] == accession)
+                self.assertEqual(seed_a['document']['original_sha256'], original_sha)
+                _release_reader(root / 'release', json.dumps(artifact_a).encode(), research)
+                conflicting_dynamic = copy.deepcopy(seed_a)
+                conflicting_dynamic['document']['original_sha256'] = dynamic_sha
+                conflicting_dynamic['document']['label'] = 'unapproved dynamic version'
+                for fact in conflicting_dynamic['facts']:
+                    fact['original_sha256'] = dynamic_sha
+                research.store.put(conflicting_dynamic)
+
+                local_store = Store(root / 'local-reader.sqlite')
+                for local_seed in artifact_a['reports']:
+                    local_store.put(local_seed, seed=True)
+                local_handler = handler_for(local_store, research)
+                local = object.__new__(local_handler)
+                local.respond = lambda status, payload: (status, payload)
+                status, local_default = local.api(SimpleNamespace(path='/api/reader', query=''))
+                self.assertEqual(status, 200, local_default)
+                self.assertEqual((status, local_default['issuer']['cik']), (200, '0000320193'))
+                status, local_seed_read = local.api(SimpleNamespace(path='/api/reader', query=f'cik={cik}'))
+                self.assertEqual((status, local_seed_read['document']['original_sha256']), (200, original_sha))
+                status, local_explicit = local.api(SimpleNamespace(path='/api/reader', query=
+                                                                    f'cik={cik}&accession={accession}'))
+                self.assertEqual((status, local_explicit['document']['original_sha256']), (200, original_sha))
+                status, local_mismatch = local.api(SimpleNamespace(path='/api/reader', query=
+                                                                     f'cik={cik}&accession={accession}&version={dynamic_sha}'))
+                self.assertEqual(status, 404)
+
+                def app_for(reader):
+                    return PublicWeb(reader, ('company.hiwd.com',), research=research)
+                app_a = app_for(_release_reader(root / 'release-a', json.dumps(artifact_a).encode(), research))
+                status, reports = self.response_app(app_a, '/api/reports', query={'cik': cik})
+                row = next(row for row in reports['reports'] if row['accession'] == accession)
+                self.assertEqual((status, row['sha256']), (200, original_sha))
+                status, default = self.response_app(app_a, '/api/reader', query={'cik': cik})
+                self.assertEqual((status, default['document']['original_sha256']), (200, original_sha))
+                status, explicit = self.response_app(app_a, '/api/reader', query={'cik': cik, 'accession': accession})
+                self.assertEqual((status, explicit['document']['original_sha256']), (200, original_sha))
+                status, exact_seed = self.response_app(app_a, '/api/reader', query={'cik': cik, 'accession': accession,
+                                                                                     'version': original_sha})
+                self.assertEqual((status, exact_seed['document']['original_sha256']), (200, original_sha))
+                self.assertEqual(self.response_app(app_a, '/api/reader', query={'cik': cik, 'accession': accession,
+                                                                                  'version': dynamic_sha})[0], 404)
+                self.assertEqual(research.submit(cik, accession),
+                                 {'status': 'already_verified', 'accession': accession, 'cik': cik})
+
+                record = {**Store.report_record(seed_a), 'original_url': seed_a['document']['original_url'],
+                          'is_amendment': False}
+                reuse_result = {'report': {}, 'receipts': {}}
+                research.materialize(seed_a['issuer'], seed_a['document'], record, reuse_result,
+                                     [Store.report_record(seed_a)])
+                self.assertTrue(reuse_result['report']['reused'])
+                self.assertEqual(reuse_result['verification'], 'financials_verified')
+                self.assertEqual(transport.calls, [])
+
+                artifact_b = build()
+                seed_b = variant(artifact_b, release_b_sha, 'release B approved version')
+                app_b = app_for(_release_reader(root / 'release-b', json.dumps(artifact_b).encode(), research))
+                status, reports_b = self.response_app(app_b, '/api/reports', query={'cik': cik})
+                row_b = next(row for row in reports_b['reports'] if row['accession'] == accession)
+                self.assertEqual((status, row_b['sha256']), (200, release_b_sha))
+                status, default_b = self.response_app(app_b, '/api/reader', query={'cik': cik})
+                self.assertEqual((status, default_b['document']['label']), (200, seed_b['document']['label']))
+                status, explicit_b = self.response_app(app_b, '/api/reader', query={'cik': cik, 'accession': accession})
+                self.assertEqual((status, explicit_b['document']['original_sha256']), (200, release_b_sha))
+
+                app_rollback = app_for(_release_reader(root / 'release-rollback', json.dumps(build()).encode(), research))
+                status, rolled_back = self.response_app(app_rollback, '/api/reader', query={'cik': cik,
+                                                                                            'accession': accession})
+                self.assertEqual((status, rolled_back['document']['original_sha256']), (200, original_sha))
+                self.assertEqual(self.response_app(app_rollback, '/api/reader', query={'cik': cik,
+                                                                                       'accession': accession,
+                                                                                       'version': release_b_sha})[0], 404)
+                self.assertEqual(transport.calls, [])
+            finally:
+                research.close()
 
     def test_budget_exhaustion_and_denial_degrade_without_a_public_500(self):
         for denied_status in (403, 429):
