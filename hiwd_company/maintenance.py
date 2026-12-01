@@ -21,6 +21,7 @@ from .discovery import MAX_LEDGER_DB_BYTES, Research, SourceUnavailable
 from .sec import NoRedirect, SECClient
 
 TASKS_PER_DAY, REQUESTS_PER_DAY = 3, 16
+PUBLIC_WINDOW_REQUESTS = 4
 HOSTS = ('www.sec.gov', 'data.sec.gov')
 
 
@@ -50,6 +51,10 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS filings (cik TEXT PRIMARY KEY, next_at INT);
                 CREATE TABLE IF NOT EXISTS control (stop TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS public_active (cik TEXT PRIMARY KEY, started_at INT NOT NULL);
+                CREATE TABLE IF NOT EXISTS consumed_public_windows (
+                    authorization_id TEXT PRIMARY KEY, release_sha TEXT NOT NULL,
+                    cik TEXT NOT NULL, accession TEXT, starts_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS pilot_runs (
                     run_id TEXT PRIMARY KEY, day TEXT NOT NULL, max_requests INT NOT NULL,
                     requests INT NOT NULL DEFAULT 0, state TEXT NOT NULL, cik TEXT,
@@ -146,14 +151,62 @@ class Ledger:
                 db.execute('UPDATE pilot_runs SET state=?,finished_at=? WHERE run_id=? AND state=?',
                            ('failed', now, run_id, 'running'))
 
-    def reserve(self, *, cik=None, public=False, pilot_id=None, pilot_limit=5, request_url=None):
-        now = self.clock()
-        day = now.astimezone(timezone.utc).date().isoformat()
-        stamp = int(now.timestamp())
+    def window_reason(self, window, cik, accession):
+        if not window.matches(cik, accession):
+            return 'outside_public_research_scope'
+        with self.connection() as db:
+            return self._window_reason(db, window, self.clock())
+
+    @staticmethod
+    def _window_admission(db, window):
+        if not db.execute('SELECT 1 FROM public_active WHERE cik=?', (window.cik,)).fetchone():
+            return None
+        grant = db.execute('SELECT authorization_id, release_sha, cik, accession, starts_at, expires_at, requests '
+                           'FROM consumed_public_windows WHERE authorization_id=?',
+                           (window.authorization_id,)).fetchone()
+        return grant if grant and grant[:6] == window.identity() else None
+
+    def window_admitted(self, window):
+        with self.connection() as db:
+            return self._window_admission(db, window) is not None
+
+    @staticmethod
+    def _window_reason(db, window, now):
+        if not window.active_at(now):
+            return 'public_research_window_closed'
+        if db.execute('SELECT 1 FROM consumed_public_windows WHERE authorization_id=?',
+                      (window.authorization_id,)).fetchone():
+            return 'public_research_task_consumed'
+        if db.execute('SELECT 1 FROM control').fetchone():
+            return 'upstream_stopped'
+        return None
+
+    def reserve(self, *, cik=None, public=False, pilot_id=None, pilot_limit=5, request_url=None,
+                public_window=None, accession=None):
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
+            now = self.clock()
+            day = now.astimezone(timezone.utc).date().isoformat()
+            stamp = int(now.timestamp())
             if db.execute('SELECT 1 FROM control').fetchone():
                 raise Paused('upstream_stopped')
+            if public_window:
+                if not public_window.active_at(now):
+                    raise Paused('public_research_window_closed')
+                if cik is None:
+                    grant = self._window_admission(db, public_window)
+                    if not grant:
+                        raise Paused('public_research_task_not_admitted')
+                    if grant[6] >= PUBLIC_WINDOW_REQUESTS:
+                        raise Paused('task_request_budget')
+                    db.execute('UPDATE consumed_public_windows SET requests=requests+1 WHERE authorization_id=?',
+                               (public_window.authorization_id,))
+                else:
+                    if not public or not public_window.matches(cik, accession):
+                        raise Paused('outside_public_research_scope')
+                    reason = self._window_reason(db, public_window, now)
+                    if reason:
+                        raise Paused(reason)
             db.execute('INSERT OR IGNORE INTO spend(day) VALUES(?)', (day,))
             tasks, requests = db.execute('SELECT tasks, requests FROM spend WHERE day=?', (day,)).fetchone()
             if cik is None:
@@ -190,6 +243,8 @@ class Ledger:
             db.execute('INSERT OR REPLACE INTO filings VALUES(?,?)', (cik, stamp + 1800))
             if public:
                 db.execute('INSERT OR REPLACE INTO public_active VALUES(?,?)', (cik, stamp))
+            if public_window:
+                db.execute('INSERT INTO consumed_public_windows VALUES(?,?,?,?,?,?,0)', public_window.identity())
 
     def succeeded(self, cik):
         with self.connection() as db:
@@ -242,7 +297,7 @@ class SECTransport(HTTPSHandler):
 
 class BudgetedSEC(SECClient):
     def __init__(self, contact, ledger, *, transport=None, soft_fail=False, clock=monotonic,
-                 pilot_id=None, pilot_limit=5, task_request_limit=None):
+                 pilot_id=None, pilot_limit=5, task_request_limit=None, public_window=None):
         self.ledger = ledger
         self.deadline = None
         self.soft_fail = soft_fail
@@ -261,8 +316,11 @@ class BudgetedSEC(SECClient):
                 if task_request_limit is not None and self._requests >= task_request_limit:
                     raise TaskRequestLimitExceeded
                 self._reservation = ledger.reserve(pilot_id=self.pilot_id, pilot_limit=self.pilot_limit,
-                                                   request_url=request.full_url if self.pilot_id else None)
+                                                   request_url=request.full_url if self.pilot_id else None,
+                                                   public_window=public_window)
                 self._requests += 1
+                if public_window and not public_window.active_at(ledger.clock()):
+                    raise Paused('public_research_window_closed')
                 limit = min(12, timeout, remaining) if remaining is not None else min(12, timeout)
                 return transport.open(request, timeout=limit)
         super().__init__(contact, ReservedOpener())

@@ -16,7 +16,7 @@ from .domain import EvidenceError
 from .filings import announcement_window, collect_window, periodic_filings
 from .parse_worker import parse_in_worker
 from .sec import DIRECTORY_URL, SECClient, SourceResult
-from .store import Store
+from .store import Store, public_research_evidence
 
 
 DATA = 'https://data.sec.gov'
@@ -229,7 +229,7 @@ class Source:
 
 class Research:
     def __init__(self, db, *, user_agent=None, client=None, clock=now, cache_db_bytes=MAX_SOURCE_DB_BYTES,
-                 report_db_bytes=None, directory_snapshot=None):
+                 report_db_bytes=None, directory_snapshot=None, public_window=None):
         self.cache = Cache(db, max_db_bytes=cache_db_bytes, clock=clock)
         self.store = Store(str(db) + '.reports.sqlite', max_bytes=report_db_bytes)
         self.source = Source(self.cache, client or (SECClient(user_agent) if user_agent else None), clock)
@@ -239,6 +239,7 @@ class Research:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sec-demand')
         self._catalog = None
         self.directory_snapshot = directory_snapshot
+        self.public_window = public_window
         # The public release seed is a separately rebuilt, hash-pinned store.
         # It is overlaid at read time so a release rollback cannot leak rows
         # from a previous seed into the durable on-demand report database.
@@ -246,7 +247,8 @@ class Research:
 
     def stored_reports(self, cik):
         """Merge durable research rows with the active release's verified seed."""
-        dynamic = self.store.reports(cik)
+        dynamic = ([Store.report_record(data) for data in self.store.public_reports(cik)]
+                   if self.public_window else self.store.reports(cik))
         if self.seed_store is None:
             return dynamic
         by_accession = {row['accession']: row for row in dynamic}
@@ -259,7 +261,11 @@ class Research:
 
     def stored_report(self, cik, accession):
         """Read a verified version from research storage or the active release seed."""
-        dynamic = self.store.read(cik, accession)
+        if self.public_window:
+            dynamic = next((data for data in self.store.public_reports(cik)
+                            if data['document']['accession'] == accession), None)
+        else:
+            dynamic = self.store.read(cik, accession)
         seed = self.seed_store.read(cik, accession) if self.seed_store is not None else None
         return seed or dynamic
 
@@ -471,7 +477,8 @@ class Research:
                 elif stored['facts'] != payload['facts']:
                     raise EvidenceError('immutable_evidence_conflict')
             else:
-                self.store.put(payload)
+                approval = self.public_window if public_research_evidence(payload) else None
+                self.store.put(payload, public_window=approval)
             result['verification'] = payload['document']['verification_status']
             result['metric_outcomes'] = payload['metric_outcomes']
             attempt.update(status='verified' if payload['facts'] else 'document_only',

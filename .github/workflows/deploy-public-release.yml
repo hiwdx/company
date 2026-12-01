@@ -61,6 +61,7 @@ jobs:
     timeout-minutes: 20
     env:
       PUBLIC_SEC_RESEARCH: ${{ inputs.public_sec_research && '1' || '0' }}
+      APPROVED_RESEARCH_WINDOW: ${{ vars.HIWD_PUBLIC_SEC_RESEARCH_WINDOW }}
     steps:
       - name: Verify that the PO approved this run
         env:
@@ -84,6 +85,20 @@ jobs:
           test -n "$FLY_API_TOKEN"
           timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
           python deployment/check_release_resources.py /tmp/company-machines.json --research-mode either
+      - name: Validate the single authorized SEC research window
+        if: inputs.public_sec_research
+        run: |
+          python - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+          from hiwd_company.public_window import PublicWindow
+          encoded = os.environ['APPROVED_RESEARCH_WINDOW']
+          window = PublicWindow.parse(encoded, os.environ['GITHUB_SHA'])
+          if window.seconds_left() <= 0:
+              raise SystemExit('Approved public research window has expired')
+          print('RESEARCH_WINDOW_JSON=' + json.dumps(json.loads(encoded), separators=(',', ':')))
+          print('RESEARCH_CIK=' + window.cik)
+          PY
       - name: Publish the approved release to the existing Machine
         id: publish
         env:
@@ -92,7 +107,9 @@ jobs:
           set -euo pipefail
           echo "attempted=true" >> "$GITHUB_OUTPUT"
           timeout --kill-after=10s 10m flyctl deploy --app hiwd-company-alpha --config fly.release.toml --ha=false --local-only \
-            --env "HIWD_PUBLIC_RESEARCH_ENABLED=$PUBLIC_SEC_RESEARCH"
+            --env "HIWD_PUBLIC_RESEARCH_ENABLED=$PUBLIC_SEC_RESEARCH" \
+            --env "HIWD_RELEASE_SHA=$GITHUB_SHA" \
+            --env "HIWD_PUBLIC_SEC_RESEARCH_WINDOW=${RESEARCH_WINDOW_JSON:-}"
       - name: Restore the standard shared public addresses
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_ALPHA_DEPLOY_TOKEN }}
@@ -123,7 +140,7 @@ jobs:
           expected=404
           if test "$PUBLIC_SEC_RESEARCH" = 1; then expected=200; fi
           actual="$(curl --silent --show-error --max-time 10 --output /dev/null --write-out '%{http_code}' \
-            'https://company.hiwd.com/api/research?cik=0000796343')"
+            "https://company.hiwd.com/api/research?cik=${RESEARCH_CIK:-0000796343}")"
           test "$actual" = "$expected"
       - name: Close Company if the release fails
         if: always() && (failure() || cancelled()) && steps.publish.outputs.attempted == 'true'

@@ -29,8 +29,9 @@ from hiwd_company.store import Store, validate_dataset
 from hiwd_company.public_web import PublicResearch, PublicWeb, Reader, _release_reader, create_app
 from hiwd_company.publication import build
 from hiwd_company.maintenance import BudgetedSEC, Ledger
-from hiwd_company.offline_directory import export_snapshot, load
+from hiwd_company.offline_directory import Snapshot, export_snapshot, load
 from hiwd_company.public_research_worker import UPSTREAM_REQUESTS
+from hiwd_company.public_window import PublicWindow
 
 CIK = '0000001001'
 ACC = '0000001001-26-000002'
@@ -129,6 +130,10 @@ class AutomaticExtractionTests(unittest.TestCase):
 
 
 class PublicSECResearchE2ETests(unittest.TestCase):
+    def window(self, moment, accession=ACC):
+        return PublicWindow('fixture-public-window', 'a' * 40, CIK, accession,
+                            int(moment.timestamp()) - 60, int(moment.timestamp()) + 900)
+
     def response_app(self, app, path, *, method='GET', query=None, body=None, host='company.hiwd.com'):
         from urllib.parse import urlencode
         status = []
@@ -210,15 +215,24 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             clock = lambda: current[0]
             root = Path(root)
             transport = self.offline_transport()
-            cache_path, budget_path = root / 'sec.sqlite', root / 'maintenance/budget.sqlite'
+            cache_path, budget_path = root / 'sec-research.sqlite', root / 'maintenance/budget.sqlite'
+            window = self.window(clock())
+            raw = json.dumps({'fields': ['cik', 'name', 'ticker', 'exchange'],
+                              'data': [[1001, 'Previously Unknown Inc', 'ZZQQ', 'Nasdaq']]}).encode()
+            snapshot = Snapshot(raw, {'url': DIRECTORY_URL, 'status': 'ok', 'http_status': 200,
+                                      'mime': 'application/json', 'sha256': sha256(raw).hexdigest(),
+                                      'bytes': len(raw), 'observed_at': STAMP,
+                                      'server_date': 'Fri, 27 Nov 2026 09:10:00 GMT'}, clock=clock)
             research = PublicResearch(cache_path, budget_path, 'hiwd company test ops@example.invalid',
-                                      transport=transport, clock=clock)
+                                      transport=transport, clock=clock, directory_snapshot=snapshot, public_window=window)
             app = PublicWeb(Reader(build(), Store(root / 'published.sqlite'), research),
                             ('company.hiwd.com',), research=research)
             status, found = self.response_app(app, '/api/search', query={'q': 'ZZQQ'})
             self.assertEqual(status, 200)
             self.assertEqual(found['scope'], 'sec_directory')
             self.assertFalse(found['candidates'][0]['has_reviewed_snapshot'])
+            self.assertTrue(found['candidates'][0]['research_available'])
+            self.assertEqual(research.submit('0000001002')['reason'], 'outside_public_research_scope')
 
             payload = json.dumps({'cik': CIK, 'accession': ACC}).encode()
             status, task = self.response_app(app, '/api/research', method='POST', body=payload)
@@ -228,6 +242,10 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertEqual(result['acquisition_plan']['annual_target'], 3)
             self.assertEqual(result['acquisition_plan']['interim_target'], 4)
             calls_after_research = list(transport.calls)
+            self.assertNotIn(DIRECTORY_URL, calls_after_research)
+            with research.ledger.connection() as db:
+                spent = db.execute('SELECT tasks, requests FROM spend').fetchall()
+            self.assertEqual(spent, [(1, 3)])
 
             status, found = self.response_app(app, '/api/search', query={'q': 'ZZQQ'})
             self.assertEqual((status, found['candidates'][0]['has_reviewed_snapshot']), (200, True))
@@ -238,56 +256,87 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             status, reports = self.response_app(app, '/api/reports', query={'cik': CIK})
             self.assertEqual(status, 200)
             self.assertEqual(reports['reports'][0]['accession'], ACC)
+            self.assertEqual(research.availability(CIK), 'public_research_task_consumed')
+
+            # A valid, unapproved payload in the same database must stay private.
+            private = next(row for row in build()['reports'] if row['issuer']['cik'] == '0000796343')
+            private_cik = private['issuer']['cik']
+            private_acc = private['document']['accession']
+            research.store.put(private)
+            # Build this test's active seed without that issuer; the dynamic copy remains private.
+            artifact = build()
+            artifact['issuers'] = [row for row in artifact['issuers'] if row['cik'] != private_cik]
+            artifact['reports'] = [row for row in artifact['reports'] if row['issuer']['cik'] != private_cik]
+            artifact_path = root / 'artifact.json'
+            artifact_path.write_text(json.dumps(artifact))
 
             # Simulate a stop after the immutable verified report is committed but
             # before its optional research-summary cache is written.
             with research.cache.connect() as db:
                 db.execute('DELETE FROM research WHERE cik=?', (CIK,))
             research.close()
-            resumed = PublicResearch(cache_path, budget_path, 'hiwd company test ops@example.invalid',
-                                     transport=transport, clock=clock)
-            resumed_app = PublicWeb(Reader(build(), Store(root / 'published.sqlite'), resumed),
-                                    ('company.hiwd.com',), research=resumed)
-            status, recovered_reports = self.response_app(resumed_app, '/api/reports', query={'cik': CIK})
-            self.assertEqual((status, recovered_reports['reports'][0]['accession']), (200, ACC))
-            status, recovered_default = self.response_app(resumed_app, '/api/reader', query={'cik': CIK})
-            self.assertEqual((status, recovered_default['document']['accession']), (200, ACC))
-            self.assertEqual(resumed.submit(CIK, ACC), {'status': 'already_verified', 'accession': ACC, 'cik': CIK})
+            version = default_report['document']['original_sha256']
+            env = {'HIWD_PUBLIC_DATA': str(root), 'HIWD_PUBLICATION': str(artifact_path),
+                   'HIWD_FLY_PROXY': '0', 'HIWD_PUBLIC_HOSTS': 'company.hiwd.com',
+                   'HIWD_PUBLIC_RESEARCH_ENABLED': '0'}
+            with patch.dict(os.environ, env), patch('hiwd_company.public_web.BudgetedSEC') as client:
+                # No directory file or research summary is present after restart.
+                off = create_app()
+                for query in ('ZZQQ', 'Previously Unknown Inc'):
+                    status, found = self.response_app(off, '/api/search', query={'q': query})
+                    self.assertEqual((status, found['candidates'][0]['cik']), (200, CIK))
+                    self.assertTrue(found['candidates'][0]['has_reviewed_snapshot'])
+                self.assertEqual(self.response_app(off, '/api/reports', query={'cik': CIK})[1]['reports'][0]['accession'], ACC)
+                self.assertEqual(self.response_app(off, '/api/reader', query={'cik': CIK})[1], default_report)
+                self.assertEqual(self.response_app(off, '/api/reader',
+                                                  query={'cik': CIK, 'accession': ACC, 'version': version}),
+                                 (200, default_report))
+                self.assertEqual(self.response_app(off, '/api/reader',
+                                                  query={'cik': CIK, 'accession': ACC, 'version': '0' * 64})[0], 404)
+                self.assertEqual(self.response_app(off, '/api/reader',
+                                                  query={'cik': private_cik, 'accession': private_acc})[0], 404)
+                self.assertEqual(self.response_app(off, '/api/reports', query={'cik': private_cik})[1]['reports'], [])
+                self.assertEqual(self.response_app(off, '/api/search', query={'q': 'ADBE'})[1]['candidates'], [])
+                self.assertEqual(self.response_app(off, '/api/research', query={'cik': CIK})[0], 404)
+                self.assertEqual(self.response_app(off, '/api/research', method='POST', body=payload)[0], 404)
+                client.assert_not_called()
+            with research.ledger.connection() as db:
+                self.assertEqual(db.execute('SELECT tasks, requests FROM spend').fetchall(), spent)
             self.assertEqual(transport.calls, calls_after_research)
 
-            # No accession means a controlled refresh; existing verified data
-            # still serves reads directly, while the expired summary permits a
-            # single metadata refresh after issuer cooldown.
-            current[0] += timedelta(hours=7)
-            self.assertEqual(resumed.submit(CIK)['status'], 'pending')
-            refreshed = resumed.tasks[CIK].result(timeout=10)
-            self.assertEqual(refreshed['verification'], 'financials_verified')
-            self.assertEqual(transport.calls[len(calls_after_research):],
-                             [f'https://data.sec.gov/submissions/CIK{CIK}.json'])
-            self.assertIsNone(resumed.source.client.deadline)
+            # Editing even a structurally valid approved payload breaks its publication binding.
+            modified = copy.deepcopy(research.store.public_reports(CIK)[0])
+            modified['document']['label'] = 'altered after approval'
+            with research.store.connect() as db:
+                db.execute('UPDATE report_versions SET payload=? WHERE cik=? AND accession=?',
+                           (json.dumps(modified), CIK, ACC))
+            with patch.dict(os.environ, env):
+                restarted = create_app()
+                self.assertEqual(self.response_app(restarted, '/api/reports', query={'cik': CIK})[1]['reports'], [])
 
-            # A persisted in-flight reservation is released on restart; verified
-            # reports remain untouched and the CIK can be retried safely.
-            current[0] += timedelta(days=1)
-            interrupted_cik = '0000001002'
-            resumed.ledger.reserve(cik=interrupted_cik, public=True)
-            resumed.close()
-            recovered = PublicResearch(cache_path, budget_path, 'hiwd company test ops@example.invalid',
-                                       transport=transport, clock=clock)
-            self.assertIn(interrupted_cik, recovered.recovered_ciks)
-            recovered.ledger.reserve(cik=interrupted_cik, public=True)
-            recovered.ledger.failed(interrupted_cik)
-            usage = resumed_app.storage_usage()
-            self.assertLessEqual(usage['source_cache_bytes'], usage['limits_bytes']['source_cache_db'])
-            self.assertLessEqual(usage['report_store_bytes'], usage['limits_bytes']['verified_report_store'])
-            self.assertLessEqual(usage['budget_bytes'], usage['limits_bytes']['budget_db'])
-            self.assertLessEqual(usage['published_seed_db_bytes'], usage['limits_bytes']['published_seed_db'])
-            self.assertEqual(usage['configured_main_database_page_limits_sum_bytes'],
-                             sum(usage['limits_bytes'][key] for key in
-                                 ('source_cache_db', 'verified_report_store', 'budget_db', 'published_seed_db')))
-            self.assertGreater(usage['source_cache_bytes'], 0)
-            self.assertGreater(usage['report_store_bytes'], 0)
-            recovered.close()
+    def test_research_storage_and_interrupted_reservation_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, budget = root / 'sources.sqlite', root / 'budget.sqlite'
+            research = PublicResearch(path, budget, 'hiwd company test ops@example.invalid')
+            research.ledger.reserve(cik=CIK, public=True)
+            research.close()
+            resumed = PublicResearch(path, budget, 'hiwd company test ops@example.invalid')
+            self.addCleanup(resumed.close)
+            self.assertIn(CIK, resumed.recovered_ciks)
+            resumed.ledger.reserve(cik=CIK, public=True)
+            resumed.ledger.failed(CIK)
+            app = PublicWeb(Reader(build(), Store(root / 'published.sqlite'), resumed),
+                            ('company.hiwd.com',), research=resumed)
+            use = app.storage_usage()
+            limits = use['limits_bytes']
+            self.assertLessEqual(use['source_cache_bytes'], limits['source_cache_db'])
+            self.assertLessEqual(use['report_store_bytes'], limits['verified_report_store'])
+            self.assertLessEqual(use['budget_bytes'], limits['budget_db'])
+            self.assertLessEqual(use['published_seed_db_bytes'], limits['published_seed_db'])
+            self.assertEqual(use['configured_main_database_page_limits_sum_bytes'],
+                             sum(limits[key] for key in ('source_cache_db', 'verified_report_store',
+                                                         'budget_db', 'published_seed_db')))
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'production parser isolation requires Linux')
     def test_supervised_public_worker_reuses_offline_directory_and_commits_under_process_isolation(self):
@@ -314,25 +363,26 @@ class PublicSECResearchE2ETests(unittest.TestCase):
             self.assertIsNone(error)
             with cache.connect() as db:
                 db.execute('DELETE FROM source_cache WHERE url=?', (DIRECTORY_URL,))
+            window = self.window(datetime.now(timezone.utc), accession=None)
             research = PublicResearch(cache_path, budget_path, 'hiwd company test ops@example.invalid',
-                                      directory_snapshot=snapshot, worker_snapshot_path=snapshot_path)
+                                      directory_snapshot=snapshot, worker_snapshot_path=snapshot_path, public_window=window)
             self.addCleanup(research.close)
             app = PublicWeb(Reader(build(), Store(root / 'published.sqlite'), research),
                             ('company.hiwd.com',), research=research)
             # Admit below the shared cap and exhaust it before the child starts.
             # A regression that tries any upstream request is then blocked by SQLite before transport.
-            research.ledger.reserve(cik=CIK, public=True)
+            research.ledger.reserve(cik=CIK, public=True, public_window=window)
             from hiwd_company.maintenance import REQUESTS_PER_DAY
             for _ in range(REQUESTS_PER_DAY):
                 research.ledger.reserve()
             self.assertEqual(self.response_app(app, '/api/search', query={'q': 'ZZQQ'})[1]['scope'],
                              'sec_directory')
-            self.assertEqual(research.submit('0000009999')['reason'], 'issuer_not_in_official_directory')
-            result = research._run_budgeted(CIK, ACC)
+            self.assertEqual(research.submit('0000009999')['reason'], 'outside_public_research_scope')
+            result = research._run_budgeted(CIK, None)
             self.assertEqual(result.get('verification'), 'financials_verified', result)
             self.assertFalse(research.ledger.active(CIK))
             self.assertEqual(self.response_app(app, '/api/reader', query={'cik': CIK})[0], 200)
-            self.assertEqual(research.submit(CIK, ACC)['status'], 'already_verified')
+            self.assertEqual(research.submit(CIK)['reason'], 'public_research_task_consumed')
             with research.ledger.connection() as db:
                 self.assertEqual(db.execute('SELECT tasks, requests FROM spend').fetchone(),
                                  (1, REQUESTS_PER_DAY))

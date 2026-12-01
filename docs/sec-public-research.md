@@ -107,6 +107,16 @@ rollback-sensitive cache or fetching the known report's original/Company
 Facts again. Explicit research requests for an accession already in the active
 seed return `already_verified`.
 
+An eligible public 10-K or 10-Q receives a publication record in the same
+SQLite transaction as its verified payload. That record binds the PO
+authorization ID, CIK, accession, original hash and payload hash. Public
+reads validate it and the report's evidence again. Search, report lists,
+default and version-specific reads work from the release seed and these
+approved rows with SEC disabled, including when the issuer-directory file
+is missing. A release seed takes precedence for the same accession. The
+public reader never opens the pilot database. Unmarked research rows, isolated
+pilot results and pending amendments are excluded.
+
 One worker and a persistent process lock prevent duplicate cross-process
 research. A durable active-task reservation is released on restart; completed
 verified report versions are stored transactionally in a separate report
@@ -183,7 +193,8 @@ files and `/data` directly before and after the single request.
 
 Both committed Fly configurations keep `HIWD_PUBLIC_RESEARCH_ENABLED=0`.
 The existing protected release workflow can override that setting for an
-explicitly approved main SHA and verifies the resulting mode after deployment.
+explicitly approved main SHA and a single authorized window. It verifies the
+resulting mode after deployment.
 Cached issuer-directory search uses the installed verified snapshot in both
 modes.
 When network research is separately enabled, requests continue to use the
@@ -195,30 +206,44 @@ are introduced.
 
 ### Scope of the next PO approval
 
-1. After PM review of this product change, approve a window to enable
-   public research on the existing app. Record the approved main SHA in the
-   repository variable `HIWD_PUBLIC_SEC_RESEARCH_APPROVED_SHA`. Dispatch the
-   existing release workflow with that exact `reviewed_sha` and
-   `public_sec_research=true`, then approve the `public-alpha` environment.
-   GitHub checks both main CI workflows, the exact SHA and the PO approval.
-   The maintenance switch stays off.
-2. Authorize the SEC User-Agent contact for recurring public research. Store
+1. After PM review, have the PO approve one issuer, one target, a UTC start
+   and expiry, and the reviewed main SHA. The proposed issuer is Amazon
+   (`AMZN`, CIK `0001018724`). A null accession limits the request to the latest
+   filing selected by the periodic-report rules. An explicit accession limits
+   the request to that filing. Numeric verification supports 10-K and 10-Q.
+2. Authorize the SEC User-Agent contact for this window. Store
    it in the existing app's protected configuration, never in report evidence,
    release artifacts or source code. Preflight the installed directory, both
    main CI checks, the shared ledger, projected cost and rollback access.
+   Set `HIWD_PUBLIC_SEC_RESEARCH_APPROVED_SHA` to the approved main SHA and
+   `HIWD_PUBLIC_SEC_RESEARCH_WINDOW` to a JSON object with these fields.
+
+   | Field | Value |
+   | --- | --- |
+   | `authorization_id` | Unique PO approval reference |
+   | `release_sha` | Exact approved main commit (40 lowercase hex characters) |
+   | `cik` | `0001018724` for the proposed Amazon trial |
+   | `accession` | `null` for latest or the exact approved accession |
+   | `starts_at`, `expires_at` | Approved UTC timestamps in `YYYY-MM-DDTHH:MM:SSZ` format |
+
+   Dispatch the existing release with that exact `reviewed_sha` and
+   `public_sec_research=true`, then use the existing `public-alpha` manual
+   approval. GitHub checks both main CI runs, the SHA and the PO review.
+   The maintenance switch stays off.
 3. In the approved window, start one new 10-K or 10-Q using the existing
    report button. The first acceptance task gets up to four request attempts
-   and 120 seconds. Verify accession, periods, units and original anchors.
+   and 120 seconds, cut short at the window expiry if earlier. SQLite records
+   the used authorization atomically with task admission. A restart or UTC
+   rollover cannot renew it. Each request rechecks expiry and the persistent
+   budget. Other issuers, a different accession and a second task are blocked.
+   Verify accession, periods, units and original anchors.
    Open the same report again and confirm that the ledger shows zero additional
-   requests. Check a published seed report, exhaustion behavior and automatic
+   requests. Check a published seed report, an out-of-scope issuer and automatic
    sleep on the same machine.
-4. Close the window by clearing the research SHA variable and dispatching
-   the same reviewed SHA with `public_sec_research=false` through the usual
-   manual approval. Leave the
-   directory snapshot, published seed, verified research database and ledger
-   intact. On 403 or 429, the persistent stop blocks further SEC requests even
-   after restart. Close the window immediately if source validation, budget,
-   availability or the existing monthly cost threshold fails. Expand coverage
-   gradually with the existing 3 annual plus 4 interim plan once PO accepts
-   the results. Continued public availability of research needs an explicit
-   decision after that first window.
+4. Admission closes as soon as the single slot is used and at the UTC expiry
+   even if the slot is unused. On 403 or 429 the persistent stop blocks future
+   SEC requests after restart. The automatic limits apply before any manual
+   cleanup. Clear both release variables, restore `public_sec_research=false`
+   through the existing manual workflow, then revoke the temporary credential.
+   The directory, approved reports and budget ledger stay in place. Any broader
+   public rollout or change to this one-task policy needs separate PO approval.
