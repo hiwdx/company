@@ -13,8 +13,7 @@
 <body>
   <a class="skip" href="#content">跳到主要内容</a>
   <header class="shell topbar">
-    <a class="brand" href="/" aria-label="hiwd company 首页"><span class="brand-symbol" aria-hidden="true">hıwd</span><span class="brand-extension">company</span></a>
-    <div class="header-actions"><a href="https://hiwd.com/" rel="noreferrer">hiwd 主站</a><button id="theme" type="button" aria-label="切换到夜间模式">夜间</button></div>
+    <a class="brand" href="/" aria-label="hiwd company 首页"><img class="brand-logo light-logo" src="/assets/hiwd-light.png" alt=""><img class="brand-logo dark-logo" src="/assets/hiwd-dark.png" alt=""><span class="brand-extension">company</span></a>
   </header>
   <main id="content" class="shell" tabindex="-1">
     <section class="lookup" aria-label="搜索公司">
@@ -31,9 +30,9 @@
       <ul id="search-results" aria-label="发行人候选" hidden></ul>
     </section>
     <section class="opening" aria-labelledby="company-title">
-      <p id="company-meta" class="company-meta"></p>
       <h1 id="company-title">上市公司阅读器</h1>
       <p id="company-intro" class="intro">从官方财报阅读经营表现，逐项核对原文。</p>
+      <p id="company-meta" class="company-meta"></p>
       <details id="other-securities" class="other-securities" hidden><summary></summary><ul></ul></details>
       <div class="report-line">
         <label for="report" class="report-picker">选择报告 <select id="report" disabled><option>正在读取报告</option></select></label>
@@ -82,6 +81,6 @@
     <section id="reporting" hidden aria-labelledby="reporting-title" class="coverage-section"><h2 id="reporting-title">报道接入状态</h2><p id="media-state" class="coverage-state"></p></section>
     <div class="reader-footer-note"><p id="provenance-mode">来源与核验时间正在加载</p><p>只组织和解释公开事实。不预测股价、不荐股、不评级，不提供买卖建议。</p></div>
   </main>
-  <footer class="shell footer"><span>hiwd company</span><span>中文阅读，原文可追溯。</span></footer>
+  <footer class="shell footer"><a href="https://hiwd.com/" rel="noreferrer">hiwd</a><div class="theme-options" aria-label="主题"><button id="theme-light" type="button">白天</button><button id="theme-dark" type="button">夜间</button></div></footer>
 </body>
 </html>
