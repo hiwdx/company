@@ -931,7 +931,7 @@ main { flex:1 0 auto; }
 .opening { padding:48px 0 32px; }
 h1 { font-size:clamp(36px, 3vw, 44px); font-weight:540; line-height:1.18; letter-spacing:-.035em; margin:0 0 12px; overflow-wrap:anywhere; }
 h1:focus:not(:focus-visible) { outline:none; }
-h1:focus-visible { outline:2px solid var(--link); outline-offset:4px; width:fit-content; }
+h1:focus-visible { outline:none; text-decoration:underline; text-decoration-color:var(--link); text-decoration-thickness:2px; text-underline-offset:6px; }
 .intro { font-size:16px; line-height:1.5; }
 .company-meta { margin-top:8px; color:var(--muted); font-size:13px; font-weight:400; }
 .report-line { justify-content:flex-start; flex-wrap:wrap; margin-top:24px; }
@@ -955,7 +955,7 @@ table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
 }
 .section-nav { display:flex; gap:24px; border:0; border-bottom:1px solid var(--line); border-radius:0; background:none; overflow-x:auto; }
 .section-nav button { flex:0 0 auto; min-height:44px; padding:8px 0; border:0; border-radius:0; background:none; }
-.section-nav button::after { left:0; right:0; }
+.section-nav button::after { left:0; right:0; transition:none; }
 .section-nav button[aria-current=page], .section-nav button:hover { background:none; }
 .section-nav span { font-size:16px; }
 .section-nav small { display:none; }
