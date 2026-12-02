@@ -113,15 +113,14 @@ window.addEventListener('hashchange', () => {
 
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  $('theme-light').setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
-  $('theme-dark').setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+  $('theme').textContent = theme === 'light' ? '夜间' : '白天';
+  $('theme').setAttribute('aria-label', theme === 'light' ? '切换到夜间模式' : '切换到白天模式');
   try { localStorage.setItem('hiwd-company-theme', theme); } catch (_) {}
 }
 let preference;
 try { preference = localStorage.getItem('hiwd-company-theme'); } catch (_) {}
 setTheme(preference || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-$('theme-light').addEventListener('click', () => setTheme('light'));
-$('theme-dark').addEventListener('click', () => setTheme('dark'));
+$('theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'));
 
 async function request(path, params, body = null) {
   const controller = new AbortController();
