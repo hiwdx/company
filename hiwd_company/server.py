@@ -14,6 +14,8 @@ from .market_navigation import market_issuers, search_market
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {'/': ('app/index.html', 'text/html; charset=utf-8'),
+          '/assets/hiwd-light.png': ('app/assets/hiwd-light.png', 'image/png'),
+          '/assets/hiwd-dark.png': ('app/assets/hiwd-dark.png', 'image/png'),
           '/app.js': ('app/app.js', 'text/javascript; charset=utf-8'),
           '/style.css': ('app/style.css', 'text/css; charset=utf-8'),
           '/manifest.webmanifest': ('app/manifest.webmanifest', 'application/manifest+json')}

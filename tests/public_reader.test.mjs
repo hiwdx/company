@@ -42,6 +42,7 @@ function reader() {
   function node(id = '') {
     return {
       hidden: id !== 'loading', disabled: false, children: [], options: [{}, {}], value: '', textContent: '',
+      parentElement: {hidden: false},
       replaceChildren(...items) { this.children = items; },
       append(...items) { this.children.push(...items); },
       addEventListener(event, handler) { events[id + ':' + event] = handler; },
@@ -272,4 +273,32 @@ test('a missing selection and retries retain the requested accession and pinned 
     ['/api/reader', {cik, accession: historical, version: historicalVersion, unit: 'millions'}],
     ['/api/reader', {cik, accession: historical, version: historicalVersion, unit: 'millions'}],
   ]);
+});
+
+test('an issuer without reports shows a concise empty state and restores report navigation later', () => {
+  const {sandbox, $} = reader();
+  sandbox.researchInfo = null;
+  sandbox.applyReportPlan({reports: [], research_mode: 'continuous', research_reason: 'research_operator_stopped'});
+  sandbox.displayError(Error('not_found'));
+  assert.equal($('report').parentElement.hidden, true);
+  assert.equal($('reader-sections').hidden, true);
+  assert.equal($('research-action').hidden, true);
+  assert.equal($('retry').hidden, true);
+  assert.equal($('error-title').textContent, '暂无已核验财报');
+  assert.equal($('error-description').textContent, '已找到发行人，尚未收录可读报告。');
+  assert.equal($('provenance-mode').textContent, '');
+  sandbox.applyReportPlan({reports: [{accession, form: '10-Q', label: '报告'}], research_mode: 'continuous', research_reason: null});
+  assert.equal($('report').parentElement.hidden, false);
+  assert.equal($('reader-sections').hidden, false);
+  assert.equal($('research-action').hidden, false);
+  sandbox.render(filing(accession, version, '111.11'));
+  assert.equal($('snapshot-label').hidden, false);
+});
+
+test('a failed report read remains distinguishable from an empty issuer', () => {
+  const {sandbox, $} = reader();
+  sandbox.displayError(Error('evidence_validation_failed'));
+  assert.equal($('error-title').textContent, '暂时无法读取这份财报');
+  assert.equal($('retry').hidden, false);
+  assert.match($('error-description').textContent, /校验失败/);
 });

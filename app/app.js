@@ -113,14 +113,15 @@ window.addEventListener('hashchange', () => {
 
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  $('theme').textContent = theme === 'dark' ? '白天' : '夜间';
-  $('theme').setAttribute('aria-label', theme === 'dark' ? '切换到白天模式' : '切换到夜间模式');
+  $('theme-light').setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
+  $('theme-dark').setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
   try { localStorage.setItem('hiwd-company-theme', theme); } catch (_) {}
 }
 let preference;
 try { preference = localStorage.getItem('hiwd-company-theme'); } catch (_) {}
 setTheme(preference || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-$('theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+$('theme-light').addEventListener('click', () => setTheme('light'));
+$('theme-dark').addEventListener('click', () => setTheme('dark'));
 
 async function request(path, params, body = null) {
   const controller = new AbortController();
@@ -150,6 +151,7 @@ function beginLoad(accession, version) {
   $('loading').hidden = false;
   for (const name of sections) $(name).hidden = true;
   if (published && cik) {
+    $('snapshot-label').hidden = false;
     $('snapshot-label').textContent = '正在核对报告';
     $('provenance-mode').textContent = '正在核对报告来源。';
     history.replaceState(null, '', reportUrl(cik, accession, version));
@@ -168,9 +170,17 @@ function displayError(error) {
   lastAttempt = error;
   const pending = error.message === 'report_not_verified';
   $('error-title').textContent = pending ? '这份财报尚未核验' : '暂时无法读取这份财报';
-  $('error-description').textContent = messages[error.message] || '读取财报失败，请重试。';
+  const empty = error.message === 'not_found' && currentIssuer && !reportList.length;
+  $('error-title').textContent = empty ? '暂无已核验财报' : $('error-title').textContent;
+  $('error-description').textContent = empty ? '已找到发行人，尚未收录可读报告。' : (messages[error.message] || '读取财报失败，请重试。');
+  $('retry').hidden = !!empty;
+  if (empty) $('reader-sections').hidden = true;
+  if (empty) {
+    section = 'overview';
+    $('snapshot-label').hidden = true;
+  }
   $('snapshot-label').textContent = '财务数字待核验';
-  $('provenance-mode').textContent = pending ? '已发现 SEC 申报，财务数字待核验。' : '本次财报读取或核验未完成。';
+  $('provenance-mode').textContent = empty ? '' : pending ? '已发现 SEC 申报，财务数字待核验。' : '本次财报读取或核验未完成。';
   const target = reportList.find(report => report.accession === $('report').value);
   if (target?.original_url) $('error-source').append(sourceLink('打开 SEC 官方原文', target, cik, target.accession));
   const fallback = researchInfo?.report?.last_verified;
@@ -254,6 +264,7 @@ function selectNavigation(issuer) {
   $('reader-sections').hidden = true;
   $('research-action').hidden = true;
   $('research-state').textContent = '';
+  $('snapshot-label').hidden = false;
   $('snapshot-label').textContent = '官方原文导航';
   $('market-coverage').textContent = '自动接入待授权。可前往官方站点阅读财报和公告。';
   const date = issuer.example;
@@ -377,7 +388,7 @@ function updateResearchAction() {
   publicResearchAccession = selected?.status === 'discovered' ? selected.accession : null;
   publicResearchAllowed = !continuousReason;
   const button = $('research-action');
-  button.hidden = false;
+  button.hidden = !publicResearchAllowed;
   button.disabled = !publicResearchAllowed;
   button.textContent = publicResearchAccession ? '核验所选报告' : '读取最新报告';
   if (continuousReason) $('research-state').textContent =
@@ -391,6 +402,8 @@ function applyReportPlan(list, accession) {
   continuousResearch = published && list.research_mode === 'continuous';
   continuousReason = list.research_reason;
   refreshReportOptions(list.reports, accession);
+  $('report').parentElement.hidden = !list.reports.length;
+  $('reader-sections').hidden = !list.reports.length;
   updateResearchAction();
 }
 
@@ -518,6 +531,7 @@ function render(data) {
   const mode = data.acquisition_mode === 'sec_on_demand' ? 'SEC 按需核验' :
     data.acquisition_mode === 'manual_import' ? '人工导入原文' : 'SEC 官方快照';
   $('snapshot-label').textContent = mode + ' · ' + (data.rows.length ? '已核验' : '仅原文');
+  $('snapshot-label').hidden = false;
   $('provenance-mode').textContent = mode + ' · 核验日 ' + doc.reviewed_on + (published ? ' · 公开快照' : ' · 本地读取');
   const unit = $('unit');
   unit.options[0].textContent = '亿' + currencyNames[data.currency];

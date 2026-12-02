@@ -50,7 +50,7 @@ body {
   margin:0;
   min-width:320px;
   color:var(--ink);
-  background:radial-gradient(ellipse 58% 34% at 72% 21%,rgba(40,208,193,.045),transparent 72%),var(--bg);
+  background:var(--bg);
   font:16px/1.65 -apple-system,BlinkMacSystemFont,system-ui,"PingFang SC","Helvetica Neue",sans-serif;
   -webkit-font-smoothing:antialiased;
   text-rendering:optimizeLegibility
@@ -136,48 +136,10 @@ h3 {
   text-decoration:none;
   border-radius:8px
 }
-.brand-symbol {
-  position:relative;
-  display:inline-block;
-  font-size:36px;
-  font-weight:430;
-  letter-spacing:-.065em;
-  line-height:1
-}
-.brand-symbol::after {
-  content:"";
-  position:absolute;
-  width:.12em;
-  height:.12em;
-  border-radius:50%;
-  top:.12em;
-  left:.51em;
-  background:var(--accent)
-}
 .brand-extension {
   font-size:28px;
   font-weight:400;
   letter-spacing:-.035em
-}
-.header-actions {
-  display:flex;
-  gap:28px;
-  align-items:center;
-  font-size:15px
-}
-.header-actions a {
-  color:var(--secondary);
-  text-decoration:none
-}
-.header-actions button {
-  padding:8px 0;
-  border:0;
-  background:none;
-  color:var(--secondary);
-  min-height:44px
-}
-.header-actions a:hover,.header-actions button:hover {
-  color:var(--link)
 }
 .opening {
   padding:42px 28px 34px
@@ -954,3 +916,61 @@ summary {
 .other-securities ul { margin-block: 5px; padding-inline-start: 20px; }
 .market-links { padding-inline-start: 20px; }
 .market-links li { margin-block: 10px; }
+
+/* Shared reader layout */
+:root { --accent:#00c2b3; }
+html { min-height:100%; }
+body { min-height:100vh; display:flex; flex-direction:column; background:var(--bg); }
+main { flex:1 0 auto; }
+.topbar { min-height:96px; padding:0; }
+.brand-logo { width:62px; height:auto; display:block; }
+.dark-logo { display:none; }
+:root[data-theme=dark] .light-logo { display:none; }
+:root[data-theme=dark] .dark-logo { display:block; }
+.brand-extension { font-size:20px; color:var(--secondary); letter-spacing:-.025em; }
+.opening { padding:48px 0 32px; }
+h1 { font-size:clamp(36px, 3vw, 44px); font-weight:540; line-height:1.18; letter-spacing:-.035em; margin:0 0 12px; overflow-wrap:anywhere; }
+h1:focus:not(:focus-visible) { outline:none; }
+h1:focus-visible { outline:2px solid var(--link); outline-offset:4px; width:fit-content; }
+.intro { font-size:16px; line-height:1.5; }
+.company-meta { margin-top:8px; color:var(--muted); font-size:13px; font-weight:400; }
+.report-line { justify-content:flex-start; flex-wrap:wrap; margin-top:24px; }
+.lookup { padding-block:24px; }
+.section-nav { margin-inline:0; }
+button, input, select, details { border-radius:10px; }
+.footer { flex:0 0 auto; margin-top:48px; padding:24px 0 32px; border-top:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:24px; color:var(--muted); font-size:13px; }
+.footer a { color:inherit; text-decoration:none; }
+.theme-options { display:flex; gap:16px; }
+.theme-options button { color:var(--muted); background:none; border:0; padding:0; border-radius:0; font:inherit; }
+.theme-options button[aria-pressed=true] { color:var(--ink); }
+table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
+@media(max-width:600px) {
+  .shell { width:calc(100% - 32px); }
+  .topbar { min-height:72px; }
+  .brand-logo { width:54px; }
+  .brand-extension { font-size:18px; }
+  .opening { padding:32px 0 24px; }
+  h1 { font-size:30px; margin:0 0 12px; }
+  .footer { padding:24px 0 32px; flex-direction:row; align-items:center; }
+}
+.section-nav { display:flex; gap:24px; border:0; border-bottom:1px solid var(--line); border-radius:0; background:none; overflow-x:auto; }
+.section-nav button { flex:0 0 auto; min-height:44px; padding:8px 0; border:0; border-radius:0; background:none; }
+.section-nav button::after { left:0; right:0; }
+.section-nav button[aria-current=page], .section-nav button:hover { background:none; }
+.section-nav span { font-size:16px; }
+.section-nav small { display:none; }
+.evidence-aside { background:none; border:0; border-radius:0; border-left:1px solid var(--line); padding:0 0 0 32px; }
+.search-controls input, .report-picker select, .solid-button, .research-action, #search-results { border-radius:10px; }
+.search-controls input, .search-controls .solid-button, .report-picker select { min-height:44px; }
+@media(max-width:540px) {
+  #company-title { font-size:30px; }
+  .section-nav { gap:24px; }
+  .evidence-aside { border-left:0; border-top:1px solid var(--line); padding:24px 0 0; }
+}
+.theme-options button { min-height:44px; }
+.error-state { padding:24px 0 48px; min-height:0; }
+.error-state h2 { color:var(--ink); font-size:24px; font-weight:540; }
+.error-state p { margin:8px 0 0; }
+#provenance-mode:empty { display:none; }
+.source-state { background:none; padding:0; color:var(--secondary); }
+@media(max-width:540px) { .source-state { margin-top:8px; } }
