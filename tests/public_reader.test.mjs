@@ -400,3 +400,45 @@ test('revenue composition renders shares, units and evidence, then clears on ano
   assert.deepEqual(calls.map(call => call[0]), ['/api/reader', '/api/reader', '/api/reader']);
   assert.equal(calls[2][1].version, historicalVersion);
 });
+
+test('public business overview uses only linked, verified income classifications', async () => {
+  const {calls, events, sandbox, $} = reader();
+  const data = filing(accession, version, '111.11');
+  data.narrative = [{kind: 'business', text: 'UNVERIFIED TEXT', anchor: 'unverified'}];
+  data.issuer.industry = 'UNVERIFIED INDUSTRY';
+  const fact = anchor => ({source_url: original(accession), anchor, period_end: '2026-03-31'});
+  const item = (name, anchor) => ({name, fact: fact(anchor), amount: '1.00', share: '50.00'});
+  data.segment_groups = [
+    {dimension: '产品与服务', total: fact('total'), items: [item('产品', 'product'), item('服务', 'service')]},
+    {dimension: '业务分部', total: fact('total'), items: [item('业务 A', 'business')]},
+    {dimension: '地区', total: fact('total'), items: [item('地区 A', 'geography')]},
+    {dimension: 'UnknownAxis', total: fact('total'), items: [item('UNKNOWN', 'unknown')]},
+  ];
+  sandbox.render(data);
+  const overview = $('business').children;
+  assert.equal(overview.length, 4);
+  assert.match(overview[0].textContent, /尚待语义核验/);
+  assert.equal(overview[1].textContent, '报告披露的产品与服务收入分类：');
+  assert.equal(overview[1].children[0].href, original(accession) + '#product');
+  assert.equal(overview[1].children[2].href, original(accession) + '#service');
+  assert.equal(overview[2].textContent, '报告披露的业务分部收入分类：');
+  assert.equal(overview[2].children[0].href, original(accession) + '#business');
+  assert.equal(overview[3].textContent, '报告披露的地区收入分类：');
+  assert.equal(overview[3].children[0].href, original(accession) + '#geography');
+  assert.ok(!JSON.stringify(overview).includes('UNVERIFIED'));
+  assert.ok(!JSON.stringify(overview).includes('UNKNOWN'));
+
+  sandbox.reportList = [{accession, sha256: version},
+    {accession: historical, sha256: historicalVersion, status: 'financials_verified'}];
+  $('report').disabled = false;
+  $('report').value = historical;
+  sandbox.request = (path, params) => {
+    calls.push([path, {...params}]);
+    return filing(historical, historicalVersion, '22.22');
+  };
+  await events['report:change']();
+  assert.equal($('business').children.length, 1);
+  assert.match($('business').children[0].textContent, /尚待语义核验/);
+  assert.deepEqual(calls.map(call => call[0]), ['/api/reader']);
+  assert.equal(calls[0][1].version, historicalVersion);
+});

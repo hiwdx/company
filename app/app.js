@@ -542,6 +542,24 @@ function appendNarrative(target, kind, label, evidence, link) {
   else target.replaceChildren(el('p', 'minor', '该报告的相关内容尚未核验。'));
 }
 
+function renderVerifiedOverview(target, groups, link) {
+  const captions = {
+    '产品与服务': '报告披露的产品与服务收入分类：',
+    '业务分部': '报告披露的业务分部收入分类：',
+    '地区': '报告披露的地区收入分类：',
+  };
+  target.replaceChildren(el('p', 'minor', '主营业务及具体产品说明尚待语义核验。'));
+  for (const group of groups || []) {
+    if (!Object.hasOwn(captions, group.dimension) || !Array.isArray(group.items) || !group.items.length) continue;
+    const line = el('p', '', captions[group.dimension]);
+    group.items.forEach((item, index) => {
+      if (index) line.append(el('span', '', '、'));
+      line.append(link(item.name, item.fact));
+    });
+    target.append(line);
+  }
+}
+
 function render(data) {
   if (!['real_official_reviewed_snapshot', 'real_official_auto_verified'].includes(data.dataset_kind))
     throw Error('evidence_validation_failed');
@@ -560,7 +578,9 @@ function render(data) {
   unit.options[0].textContent = '亿' + currencyNames[data.currency];
   unit.options[1].textContent = '百万' + currencyNames[data.currency];
   unit.disabled = !data.rows.length;
-  if (issuer.industry && !data.narrative.some(item => item.kind === 'business')) {
+  if (published) {
+    renderVerifiedOverview($('business'), data.segment_groups, link);
+  } else if (issuer.industry && !data.narrative.some(item => item.kind === 'business')) {
     $('business').replaceChildren(el('p', '', 'SEC 行业分类 · ' + issuer.industry));
   } else {
     appendNarrative($('business'), 'business', '报告中的业务说明', data.narrative, link);
