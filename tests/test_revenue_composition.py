@@ -77,6 +77,15 @@ class RevenueCompositionTests(unittest.TestCase):
             self.assertEqual(read_model(data)['segment_groups'], [], problem)
             self.assertTrue(read_model(data)['rows'])
 
+    def test_nvidia_displays_business_axis_and_keeps_all_evidence(self):
+        data = json.loads((ROOT / 'data/reports/0001045810-26-000021.json').read_text())
+        group = read_model(data)['segment_groups'][0]
+        self.assertEqual(group['dimension'], '业务分部')
+        self.assertEqual(len(group['items']), 2)
+        for item in group['items']:
+            self.assertEqual(len(item['fact']['members']), 2)
+            self.assertTrue(any('ConsolidationItemsAxis' in pair[0] for pair in item['fact']['members']))
+
     def test_prior_comparison_is_not_invented(self):
         items = read_model(self.data)['segment_groups'][0]['items']
         self.assertTrue(all('yoy' not in item for item in items))

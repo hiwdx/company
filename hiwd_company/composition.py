@@ -68,6 +68,11 @@ def groups(components, revenue, divisor):
                               'share': str(share), 'fact': fact})
         except (EvidenceError, ValueError, KeyError, TypeError):
             continue
-        labels = [AXIS_LABELS.get(axis.split(':')[-1], axis.split(':')[-1]) for axis in axes]
-        result.append({'dimension': ' / '.join(labels), 'items': items, 'total': revenue})
+        # Fixed auxiliary axes remain attached to each fact as evidence but
+        # are not labels for the dimension being compared.
+        varying_axes = [axis for axis in axes if len({dict(members)[axis] for members, _ in entries}) > 1]
+        display_axes = varying_axes or [axis for axis in axes if axis.split(':')[-1] in AXIS_LABELS]
+        labels = [AXIS_LABELS.get(axis.split(':')[-1], '披露分类') for axis in display_axes]
+        result.append({'dimension': ' / '.join(dict.fromkeys(labels)) or '披露分类',
+                       'items': items, 'total': revenue})
     return result

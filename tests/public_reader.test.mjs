@@ -355,3 +355,48 @@ test('coverage distinguishes incomplete history, unsupported forms and failed re
   assert.match($('error-description').textContent, /失败/);
   assert.deepEqual(calls, []);
 });
+
+test('revenue composition renders shares, units and evidence, then clears on another report', async () => {
+  const {calls, events, sandbox, $} = reader();
+  const component = {source_url: original(accession), anchor: 'component', period_end: '2026-03-31'};
+  const total = {source_url: original(accession), anchor: 'total', period_end: '2026-03-31'};
+  const withComposition = unit => {
+    const data = filing(accession, version, '111.11');
+    data.unit = unit === 'millions' ? '百万美元' : '亿美元';
+    data.segment_groups = [{dimension: '业务分部', total, items: [{
+      name: '业务 A', amount: unit === 'millions' ? '12,345.00' : '123.45',
+      share: '60.00', fact: component,
+    }]}];
+    return data;
+  };
+  sandbox.reportList = [{accession, sha256: version},
+    {accession: historical, sha256: historicalVersion, status: 'financials_verified'}];
+  sandbox.request = (path, params) => {
+    calls.push([path, {...params}]);
+    return params.accession === historical ? filing(historical, historicalVersion, '22.22')
+      : withComposition(params.unit);
+  };
+  $('report').disabled = false;
+  $('unit').value = 'millions';
+  await events['unit:change']();
+  let lines = $('composition').children;
+  assert.match(lines[0].textContent, /业务分部/);
+  assert.equal(lines[0].children[0].href, original(accession) + '#total');
+  assert.equal(lines[1].children[0].textContent, '业务 A');
+  assert.equal(lines[1].children[1].textContent, '12,345.00 百万美元 · 60.00%');
+  assert.equal(lines[1].children[2].href, original(accession) + '#component');
+
+  $('unit').value = 'hundred_millions';
+  await events['unit:change']();
+  lines = $('composition').children;
+  assert.equal(lines[1].children[1].textContent, '123.45 亿美元 · 60.00%');
+  assert.equal(lines[1].children[2].href, original(accession) + '#component');
+
+  $('report').value = historical;
+  await events['report:change']();
+  lines = $('composition').children;
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].textContent, '该报告的收入构成尚未核验。');
+  assert.deepEqual(calls.map(call => call[0]), ['/api/reader', '/api/reader', '/api/reader']);
+  assert.equal(calls[2][1].version, historicalVersion);
+});
