@@ -389,7 +389,7 @@ function updateResearchAction() {
   if (!continuousResearch) return;
   const selected = reportList.find(report => report.accession === $('report').value);
   publicResearchAccession = ['discovered', 'failed'].includes(selected?.status) ? selected.accession : null;
-  publicResearchAllowed = !continuousReason && selected?.status !== 'unsupported';
+  publicResearchAllowed = !continuousReason && !['unsupported', 'revision_pending'].includes(selected?.status);
   const button = $('research-action');
   button.hidden = !publicResearchAllowed;
   button.disabled = !publicResearchAllowed;
@@ -409,10 +409,15 @@ function applyReportPlan(list, accession) {
   const coverage = coverageInfo;
   $('coverage-state').textContent = Number.isInteger(coverage?.annual_found) && Number.isInteger(coverage?.interim_found) ?
     ('已发现年报 ' + coverage.annual_found + '/3 · 中期报告 ' + coverage.interim_found + '/4' +
+      ' · 财务已核验 ' + (coverage.financials_verified_count ?? 0) +
+      ' · 仅原文 ' + (coverage.document_only_count ?? 0) + ' · 待核验 ' + (coverage.pending_count ?? 0) +
+      (coverage.source_cutoff ? ' · 申报目录截至 ' + coverage.source_cutoff : '') +
+      (coverage.stale ? ' · 目录已过期' : '') +
       (coverage.coverage_state === 'incomplete' ? ' · 目录尚未查全' :
        coverage.coverage_state === 'exhausted' && (coverage.annual_found < 3 || coverage.interim_found < 4) ? ' · 已查目录中未发现更多报告' : '') +
       (coverage.interim_classification === 'unsupported' ? ' · 外国发行人中期报告暂不支持' : '') +
-      (coverage.amendment_accessions?.length ? ' · 修订待审 ' + coverage.amendment_accessions.length : '')) : '';
+      ((coverage.amendment_accessions?.length || coverage.review_pending_accessions?.length) ?
+        ' · 修订或冲突待审 ' + ((coverage.amendment_accessions?.length || 0) + (coverage.review_pending_accessions?.length || 0)) : '')) : '';
   refreshReportOptions(list.reports, accession);
   $('report').parentElement.hidden = !list.reports.length;
   $('reader-sections').hidden = !list.reports.length;
@@ -435,8 +440,9 @@ async function loadReports(accession, version) {
     applyReportPlan(list, accession);
     if (!list.reports.length) throw Error('not_found');
     if (continuousResearch && !version && list.reports.some(row => row.accession === accession &&
-        ['discovered', 'failed', 'unsupported'].includes(row.status))) {
+        ['discovered', 'failed', 'unsupported', 'revision_pending'].includes(row.status))) {
       const selected = list.reports.find(row => row.accession === accession);
+      if (selected.status === 'revision_pending') { $('loading').hidden = true; return displayError(Error('revision_pending')); }
       if (selected.status === 'unsupported') { $('loading').hidden = true; return displayError(Error('unsupported')); }
       if (selected.status === 'failed') { $('loading').hidden = true; return displayError(Error('source_unavailable')); }
       return showPendingReport();
@@ -693,13 +699,14 @@ async function readSelected() {
   const report = reportList.find(item => item.accession === accession);
   if (!published && report && ['discovered', 'revision_pending', 'needs_semantic_review'].includes(report.status))
     return startResearch(accession);
-  const pending = continuousResearch && ['discovered', 'failed', 'unsupported'].includes(report?.status);
+  const pending = continuousResearch && ['discovered', 'failed', 'unsupported', 'revision_pending'].includes(report?.status);
   const pinned = params.get('report') === accession ? params.get('version') : null;
   const version = published && !pending ? pinned || report?.sha256 : null;
   const id = beginLoad(accession, version);
   if (continuousResearch) {
     updateResearchAction();
     if (pending) {
+      if (report.status === 'revision_pending') { $('loading').hidden = true; return displayError(Error('revision_pending')); }
       if (report.status === 'unsupported') { $('loading').hidden = true; return displayError(Error('unsupported')); }
       if (report.status === 'failed') { $('loading').hidden = true; return displayError(Error('source_unavailable')); }
       return showPendingReport();

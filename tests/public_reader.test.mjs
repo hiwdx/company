@@ -333,12 +333,15 @@ test('coverage distinguishes incomplete history, unsupported forms and failed re
   sandbox.continuousResearch = true;
   sandbox.applyReportPlan({research_mode: 'continuous', research_reason: null,
     coverage: {annual_found: 1, interim_found: 0, coverage_state: 'incomplete',
-      interim_classification: 'unsupported', amendment_accessions: ['revision']},
+      interim_classification: 'unsupported', amendment_accessions: ['revision'], financials_verified_count: 1,
+      document_only_count: 1, pending_count: 2, source_cutoff: '2026-11-27', stale: true},
     reports: [{accession, sha256: version, form: '10-K', label: '2026', status: 'financials_verified'},
       {accession: historical, form: '20-F', label: '2025', status: 'unsupported', original_url: original(historical)}]}, accession);
   assert.match($('coverage-state').textContent, /目录尚未查全/);
+  assert.match($('coverage-state').textContent, /财务已核验 1 · 仅原文 1 · 待核验 2/);
+  assert.match($('coverage-state').textContent, /申报目录截至 2026-11-27 · 目录已过期/);
   assert.match($('coverage-state').textContent, /暂不支持/);
-  assert.match($('coverage-state').textContent, /修订待审 1/);
+  assert.match($('coverage-state').textContent, /修订或冲突待审 1/);
   assert.equal($('research-action').textContent, '继续发现历史报告');
   $('report').value = historical;
   await events['report:change']();

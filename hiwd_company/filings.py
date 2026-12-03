@@ -78,13 +78,14 @@ def inspect_manifest(index, cik):
     return recent, entries
 
 
-def collect_window(index, cik, observed_on, start, fetch_page, *, enough=None):
+def collect_window(index, cik, observed_on, start, fetch_page, *, enough=None, reject_page=None):
     """Read every declared intersecting page. Observation derives from retrieval, not the UI."""
     since, until = iso(start), iso(observed_on)
     if since > until:
         raise ValueError('invalid_window_order')
     recent, manifest = inspect_manifest(index, cik)
     rows, requested, missing, rejected, loaded, unsearched = list(recent), [], [], [], [], []
+    seen = {row['accessionNumber'] for row in recent}
     for name, (first, last, count, _) in sorted(manifest.items(), key=lambda item: item[1][3]):
         if not (first <= until and last >= since):
             continue
@@ -99,16 +100,26 @@ def collect_window(index, cik, observed_on, start, fetch_page, *, enough=None):
         if result is None:
             missing.append(name)
             continue
-        page = read_page(result)
-        dt = [iso(row['filingDate']) for row in page]
-        if len(page) != count or not dt or min(dt) != first or max(dt) != last:
-            rejected.append({'name': name, 'reason': 'submissions_page_receipt_mismatch',
-                             'declared_count': count, 'actual_count': len(page),
+        page, dt = None, []
+        try:
+            page = read_page(result)
+            dt = [iso(row['filingDate']) for row in page]
+            if len(page) != count or not dt or min(dt) != first or max(dt) != last:
+                raise ValueError('submissions_page_receipt_mismatch')
+            if seen.intersection(row['accessionNumber'] for row in page):
+                raise ValueError('submissions_duplicate_accession')
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            reason = str(exc) or 'submissions_page_invalid'
+            rejected.append({'name': name, 'reason': reason, 'declared_count': count,
+                             'actual_count': len(page) if page is not None else None,
                              'declared_from': first.isoformat(), 'declared_to': last.isoformat(),
                              'actual_from': min(dt).isoformat() if dt else None,
                              'actual_to': max(dt).isoformat() if dt else None})
+            if reject_page:
+                reject_page(name, reason)
             missing.append(name)
             continue
+        seen.update(row['accessionNumber'] for row in page)
         rows.extend(page)
         loaded.append(name)
     accessions = {row['accessionNumber'] for row in rows}
