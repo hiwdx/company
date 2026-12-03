@@ -14,3 +14,9 @@
 | Alphabet 移动深色 | [查看](before-alphabet-mobile-dark.jpg) | [查看](after-alphabet-mobile-dark.jpg) |
 
 Microsoft、Amazon 的深浅色桌面及移动截图，以及模拟允许研究时最终操作区的桌面、移动截图，见本目录对应文件。基本页面截图摄于最后修正移动端操作区纵向排列之前；研究按钮的最终排列以 `after-research-*` 为准。测试中的研究入口仅模拟可用状态，没有发起研究请求。
+
+## 最终研究操作区与无障碍复核
+
+- [1440px 桌面截图](after-research-desktop-dark.jpg)（浏览器视口 1440 × 900，完整页面截图宽 1440px）。
+- [390px 移动截图](after-research-mobile-dark.jpg)（浏览器视口及截图 390 × 844）。
+- 本地模拟研究可用状态，仅显示操作按钮，未点击或发起 SEC 请求。搜索结果将焦点移至公司标题，不会重新聚焦搜索输入框；键盘 Tab 可显示跳转链接，回车后焦点进入主要内容。

@@ -116,10 +116,12 @@ h3 {
   color:var(--bg);
   border-radius:14px;
   z-index:10;
-  transform:translateY(-180%)
+  transform:translateY(-200%);
+  clip-path:inset(50%)
 }
-.skip:focus {
-  transform:none
+.skip:focus-visible {
+  transform:none;
+  clip-path:none
 }
 .topbar {
   min-height:124px;

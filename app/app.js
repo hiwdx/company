@@ -325,7 +325,8 @@ async function findCompanies(event) {
       $('search-status').textContent = '';
       if (issuer.kind === 'market_navigation') selectNavigation(issuer);
       else selectIssuer(issuer, null, data.scope === 'sec_directory');
-      $('company-query').focus({preventScroll: true});
+      $('company-title').tabIndex = -1;
+      $('company-title').focus({preventScroll: true});
     };
     if (data.candidates.length === 1) {
       openResult(data.candidates[0]);
