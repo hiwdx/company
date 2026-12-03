@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from .catalog import CIK, normalize
 from .domain import EvidenceError
-from .filings import announcement_window, collect_window, periodic_filings
+from .filings import announcement_window, collect_window, inspect_manifest, iso, periodic_filings
 from .parse_worker import parse_in_worker
 from .sec import DIRECTORY_URL, SECClient, SourceResult
 from .store import Store, public_research_evidence
@@ -34,6 +34,19 @@ RESULT_TTL = timedelta(hours=6)
 DIRECTORY_TTL = timedelta(days=1)
 ORIGINAL_TTL = timedelta(days=7)
 ET = ZoneInfo('America/New_York')
+
+
+def history_targets_satisfied(rows, next_page_last, cutoff):
+    rows = [row for row in rows if iso(row['filingDate']) <= cutoff]
+    annual = sorted({row['reportDate'] for row in rows if row['form'] in ('10-K', '20-F', '40-F')}, reverse=True)
+    interim = sorted({row['reportDate'] for row in rows if row['form'] == '10-Q'}, reverse=True)
+    if len(annual) < ANNUAL_TARGET or len(interim) < INTERIM_TARGET:
+        return False
+    # A report ends on or before filing. Pages sharing a boundary date must
+    # still be examined; the 90-day announcement window must also be covered.
+    boundary = min(iso(annual[ANNUAL_TARGET - 1]), iso(interim[INTERIM_TARGET - 1]),
+                   cutoff - timedelta(days=89))
+    return next_page_last < boundary
 
 
 class SourceUnavailable(ValueError):
@@ -353,22 +366,29 @@ class Research:
         issuer = {**listed, 'name': index['name'], 'label': index['name'], 'sic': index.get('sic'),
                   'industry': index.get('sicDescription')}
         cutoff = observed_cutoff(index_receipt)
+        recent_rows, manifest = inspect_manifest(index, cik)
+        oldest = min([iso(row['filingDate']) for row in recent_rows] + [entry[0] for entry in manifest.values()])
         requested = 0
 
         def read_history(name):
             nonlocal requested
-            requested += 1
-            if requested > max_history_pages:
-                return None
+            url = f'{DATA}/submissions/{name}'
+            cached = self.cache.raw(url)
+            fresh = cached and self.clock() - datetime.fromisoformat(cached[1]['observed_at']) < ORIGINAL_TTL
+            if not fresh:
+                if requested >= max_history_pages:
+                    return None
+                requested += 1
             try:
-                return json.loads(self.source.fetch(f'{DATA}/submissions/{name}', ttl=ORIGINAL_TTL)[0])
+                return json.loads(self.source.fetch(url, ttl=ORIGINAL_TTL)[0])
             except SourceUnavailable:
                 if operating:
                     raise
                 return None
 
-        window = collect_window(index, cik, cutoff.isoformat(), (cutoff - timedelta(days=HISTORY_DAYS - 1)).isoformat(),
-                                read_history)
+        window = collect_window(index, cik, cutoff.isoformat(), oldest.isoformat(), read_history,
+                                enough=(lambda rows, last: history_targets_satisfied(rows, last, cutoff))
+                                if operating else None)
         if fail_on_incomplete_history and (window['missing_pages'] or window['rejected_pages']):
             raise EvidenceError('pilot_history_incomplete')
         historical, rows = periodic_filings(window, cik)
@@ -402,16 +422,30 @@ class Research:
         interim = [row for row in historical if row['form'].removesuffix('/A') == '10-Q'
                    and not row['is_amendment']]
         foreign_interim = [row for row in window['rows'] if row['form'].removesuffix('/A') == '6-K']
-        supported_annual = [row for row in annual if row['form'] == '10-K'] if operating else annual
-        target_rows = supported_annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
+        def distinct_periods(records):
+            seen, unique = set(), []
+            for row in records:
+                if row['report_end'] not in seen:
+                    seen.add(row['report_end'])
+                    unique.append(row)
+            return unique
+        annual, interim = distinct_periods(annual), distinct_periods(interim)
+        target_rows = annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
         plan_accessions = [row['accession'] for row in target_rows]
         acquisition_plan = {
-            'window_days': HISTORY_DAYS,
+            'window_days': None,
             'annual_target': ANNUAL_TARGET,
             'interim_target': INTERIM_TARGET,
             'target_accessions': plan_accessions,
+            'coverage_state': 'incomplete' if window['missing_pages'] else ('sufficient' if window['unsearched_pages'] else 'exhausted'),
+            'annual_found': min(len(annual), ANNUAL_TARGET),
+            'interim_found': min(len(interim), INTERIM_TARGET),
+            'interim_classification': ('unsupported' if foreign_interim and not interim else '10-Q'),
+            'unsupported_accessions': [row['accession'] for row in target_rows if row['form'] not in ('10-K', '10-Q')],
+            'amendment_accessions': [row['accession'] for row in historical if row['is_amendment']],
             'verified_accessions': [key for key in plan_accessions if key in verified_accessions],
-            'pending_accessions': [key for key in plan_accessions if key not in verified_accessions],
+            'pending_accessions': [row['accession'] for row in target_rows
+                                   if row['form'] in ('10-K', '10-Q') and row['accession'] not in verified_accessions],
             'foreign_20f_accessions': [row['accession'] for row in annual
                                        if row['form'].removesuffix('/A') == '20-F'],
             'foreign_6k_review_candidates': [row['accessionNumber'] for row in foreign_interim],
@@ -426,6 +460,9 @@ class Research:
         target = accession or result['latest_accession']
         checked_at = self.clock().isoformat()
         result['report'] = {'requested_accession': target, 'checked_at': checked_at, 'status': 'no_filing'}
+        if operating and not target and historical:
+            result['verification'] = 'unsupported_filing_form'
+            result['report']['status'] = 'unsupported'
         chosen = next((row for row in rows if row['accessionNumber'] == target), None)
         if accession and chosen is None:
             raise EvidenceError('filing_not_found_in_official_window')

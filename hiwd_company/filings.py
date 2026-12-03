@@ -78,15 +78,18 @@ def inspect_manifest(index, cik):
     return recent, entries
 
 
-def collect_window(index, cik, observed_on, start, fetch_page):
+def collect_window(index, cik, observed_on, start, fetch_page, *, enough=None):
     """Read every declared intersecting page. Observation derives from retrieval, not the UI."""
     since, until = iso(start), iso(observed_on)
     if since > until:
         raise ValueError('invalid_window_order')
     recent, manifest = inspect_manifest(index, cik)
-    rows, requested, missing, rejected, loaded = list(recent), [], [], [], []
+    rows, requested, missing, rejected, loaded, unsearched = list(recent), [], [], [], [], []
     for name, (first, last, count, _) in sorted(manifest.items(), key=lambda item: item[1][3]):
         if not (first <= until and last >= since):
+            continue
+        if not missing and enough and enough(rows, last):
+            unsearched.append(name)
             continue
         requested.append(name)
         if missing:
@@ -119,9 +122,9 @@ def collect_window(index, cik, observed_on, start, fetch_page):
         'coverage_from': coverage_from.isoformat(), 'declared_history_from': all_known_from.isoformat(),
         'manifest': [{'name': name, 'from': first.isoformat(), 'to': last.isoformat(), 'count': n}
                      for name, (first, last, n, _) in manifest.items()],
-        'requested_pages': requested, 'loaded_pages': loaded, 'missing_pages': missing,
+        'requested_pages': requested, 'loaded_pages': loaded, 'missing_pages': missing, 'unsearched_pages': unsearched,
         'rejected_pages': rejected, 'recent_count': len(recent),
-        'complete': not missing and coverage_from <= since,
+        'complete': not missing and not unsearched and coverage_from <= since,
         'rows': sorted((row for row in rows if since <= iso(row['filingDate']) <= until),
                        key=lambda row: (row['filingDate'], row['accessionNumber']), reverse=True)
     }

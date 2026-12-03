@@ -18,7 +18,8 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from hiwd_company.auto_facts import extract
-from hiwd_company.discovery import Cache, Research, Source, SourceUnavailable, directory, query_directory
+from hiwd_company.discovery import (Cache, Research, Source, SourceUnavailable, directory,
+                                    history_targets_satisfied, query_directory)
 from hiwd_company.domain import EvidenceError
 from hiwd_company.filings import announcement_window, collect_window, periodic_filings
 from hiwd_company.reader import read_model
@@ -325,6 +326,98 @@ class PublicSECResearchE2ETests(unittest.TestCase):
                 self.assertEqual(self.response_app(off, '/api/reader', query={
                     'cik': CIK, 'accession': prior_id, 'version': saved['document']['original_sha256']}), (200, saved))
                 self.assertEqual(self.response_app(off, '/api/research', query={'cik': CIK})[0], 404)
+
+    def test_archive_discovery_advances_across_tasks_without_refetching_cached_pages(self):
+        raw = json.dumps(DIRECTORY).encode()
+        clock_value = [datetime.fromisoformat(STAMP)]
+        clock = lambda: clock_value[0]
+        receipt = {'url': DIRECTORY_URL, 'status': 'ok', 'http_status': 200, 'mime': 'application/json',
+                   'sha256': sha256(raw).hexdigest(), 'bytes': len(raw), 'observed_at': STAMP,
+                   'server_date': 'Fri, 27 Nov 2026 09:10:00 GMT'}
+        snapshot = Snapshot(raw, receipt, clock=clock)
+        with tempfile.TemporaryDirectory() as tmp, patch('hiwd_company.sec.time.sleep'):
+            root = Path(tmp)
+            transport = self.offline_transport(history_page_count=2)
+            research = PublicResearch(root / 'sec.sqlite', root / 'budget.sqlite',
+                                      'hiwd company test ops@example.invalid', transport=transport, clock=clock,
+                                      directory_snapshot=snapshot, operation=PublicOperation('history', 'a' * 40))
+            self.addCleanup(research.close)
+            app = PublicWeb(Reader(build(), Store(root / 'seed.sqlite'), research),
+                            ('company.hiwd.com',), research=research)
+            submit = lambda: self.response_app(app, '/api/research', method='POST',
+                                               body=json.dumps({'cik': CIK}).encode())
+            self.assertEqual(submit()[1]['status'], 'pending')
+            first = research.tasks[CIK].result(timeout=10)
+            self.assertEqual(first['verification'], 'financials_verified')
+            self.assertEqual(first['acquisition_plan']['coverage_state'], 'incomplete')
+            self.assertEqual(len(transport.calls), 4)
+            first_page = f'https://data.sec.gov/submissions/CIK{CIK}-submissions-001.json'
+            second_page = f'https://data.sec.gov/submissions/CIK{CIK}-submissions-002.json'
+            self.assertIn(first_page, transport.calls)
+            self.assertNotIn(second_page, transport.calls)
+            before = len(transport.calls)
+            read = self.response_app(app, '/api/reader', query={'cik': CIK, 'accession': ACC})
+            self.assertEqual(read[0], 200)
+            self.assertEqual(len(transport.calls), before)
+            clock_value[0] += timedelta(hours=6)
+            self.assertEqual(submit()[1]['status'], 'pending')
+            second = research.tasks[CIK].result(timeout=10)
+            self.assertEqual(second['acquisition_plan']['coverage_state'], 'exhausted')
+            self.assertEqual(second['acquisition_plan']['annual_found'], 3)
+            self.assertEqual(second['acquisition_plan']['interim_found'], 0)
+            self.assertEqual(transport.calls.count(first_page), 1)
+            self.assertEqual(transport.calls.count(second_page), 1)
+            self.assertEqual(second['report']['status'], 'verified')
+            self.assertTrue(second['report']['reused'])
+            self.assertLessEqual(len(transport.calls) - before, 4)
+            listing = self.response_app(app, '/api/reports', query={'cik': CIK})[1]
+            self.assertEqual(listing['coverage']['annual_found'], 3)
+            with research.ledger.connection() as db:
+                self.assertEqual(db.execute('SELECT tasks FROM spend').fetchone()[0], 2)
+
+    def test_targets_count_distinct_actual_periods_and_keep_revisions_separate(self):
+        filings = [FILING]
+        for number, (filed, end, form) in enumerate([
+            ('2025-11-09', '2025-09-30', '10-K'),
+            ('2024-11-09', '2024-09-30', '10-K'),
+            ('2026-11-15', '2026-09-30', '10-K/A'),
+            ('2026-11-10', '2025-09-30', '10-K'),
+            ('2026-08-09', '2026-06-30', '10-Q'),
+            ('2026-05-09', '2026-03-31', '10-Q'),
+            ('2026-02-09', '2025-12-31', '10-Q'),
+            ('2025-08-09', '2025-06-30', '10-Q'),
+            ('2025-05-09', '2025-03-31', '10-Q'),
+        ], 10):
+            filings.append({**FILING, 'accessionNumber': f'{CIK}-26-{number:06}',
+                            'filingDate': filed, 'reportDate': end, 'form': form,
+                            'primaryDocument': f'doc-{number}.htm'})
+        name = f'CIK{CIK}-submissions-001.json'
+        index = {'cik': int(CIK), 'name': 'Unknown Placeholder Stores', 'tickers': ['ZZQQ'],
+                 'filings': {'recent': arrays(*filings), 'files': [{'name': name,
+                 'filingFrom': '2023-02-01', 'filingTo': '2024-01-02', 'filingCount': 1}]}}
+        raw = json.dumps(DIRECTORY).encode()
+        receipt = {'url': DIRECTORY_URL, 'status': 'ok', 'http_status': 200, 'mime': 'application/json',
+                   'sha256': sha256(raw).hexdigest(), 'bytes': len(raw), 'observed_at': STAMP,
+                   'server_date': 'Fri, 27 Nov 2026 09:10:00 GMT'}
+        with tempfile.TemporaryDirectory() as tmp, patch('hiwd_company.sec.time.sleep'):
+            root = Path(tmp)
+            transport = self.offline_transport(extra={f'https://data.sec.gov/submissions/CIK{CIK}.json': json.dumps(index).encode()})
+            snapshot = Snapshot(raw, receipt, clock=lambda: datetime.fromisoformat(STAMP))
+            research = PublicResearch(root / 'sec.sqlite', root / 'budget.sqlite',
+                                      'hiwd company test ops@example.invalid', transport=transport,
+                                      clock=lambda: datetime.fromisoformat(STAMP), directory_snapshot=snapshot,
+                                      operation=PublicOperation('history', 'a' * 40))
+            self.addCleanup(research.close)
+            self.assertEqual(research.submit(CIK)['status'], 'pending')
+            result = research.tasks[CIK].result(timeout=10)
+            plan = result['acquisition_plan']
+            self.assertEqual((plan['annual_found'], plan['interim_found']), (3, 4))
+            self.assertEqual(len(plan['target_accessions']), 7)
+            self.assertEqual(len(plan['amendment_accessions']), 1)
+            self.assertNotIn(plan['amendment_accessions'][0], plan['target_accessions'])
+            self.assertEqual(plan['coverage_state'], 'sufficient')
+            self.assertNotIn(f'https://data.sec.gov/submissions/{name}', transport.calls)
+            self.assertEqual(len(transport.calls), 3)
 
     def test_real_public_research_pipeline_persists_and_resumes_without_sec_calls(self):
         with tempfile.TemporaryDirectory() as root, patch('hiwd_company.sec.time.sleep'):
@@ -893,6 +986,18 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(events['entries'][0]['is_amendment'])
         self.assertEqual(events['entries'][0]['items'][0]['code'], '2.02')
         self.assertEqual(events['entries'][1]['form'], '6-K')
+
+    def test_history_boundary_does_not_skip_tied_or_newer_periods(self):
+        from datetime import date
+        periods = [('10-K', '2026-09-30'), ('10-K', '2025-09-30'), ('10-K', '2024-09-30'),
+                   ('10-Q', '2026-06-30'), ('10-Q', '2026-03-31'), ('10-Q', '2025-12-31'),
+                   ('10-Q', '2025-06-30'), ('10-K/A', '2026-09-30')]
+        rows = [{'form': form, 'reportDate': end, 'filingDate': end} for form, end in periods]
+        cutoff = date(2026, 11, 27)
+        self.assertFalse(history_targets_satisfied(rows, date(2024, 9, 30), cutoff))
+        self.assertFalse(history_targets_satisfied(rows, date(2024, 10, 1), cutoff))
+        self.assertTrue(history_targets_satisfied(rows, date(2024, 9, 29), cutoff))
+        self.assertFalse(history_targets_satisfied(rows[:-2], date(2020, 1, 1), cutoff))
 
     def test_revision_remains_distinct_and_precedes_original(self):
         amended = dict(FILING, accessionNumber='0000001001-26-000005', form='10-K/A',

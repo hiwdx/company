@@ -33,6 +33,14 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';
 MAX_PUBLISHED_DB_BYTES = 64 * 1024 * 1024
 
 
+def needs_history_discovery(saved):
+    if not saved:
+        return False
+    plan = saved.get('acquisition_plan', {})
+    # Older cache records predate complete-history pagination; refresh them once.
+    return plan.get('coverage_state') in (None, 'incomplete')
+
+
 class PublicResearch(Research):
     """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
     REQUEST_WINDOW_SECONDS = 195
@@ -81,7 +89,7 @@ class PublicResearch(Research):
         saved = saved if saved is not None else self.cache.report(cik) or {}
         targets = saved.get('acquisition_plan', {}).get('target_accessions', [])
         return [row for row in saved.get('history', []) if row['accession'] in targets
-                and row['form'] in ('10-K', '10-Q') and not row['is_amendment']]
+                and not row['is_amendment']]
 
     def status(self, cik, accession=None):
         if self.operation:
@@ -121,12 +129,18 @@ class PublicResearch(Research):
                 return {'status': 'blocked', 'reason': 'issuer_not_in_official_directory'}
             saved = None if window else self.cache.report(cik)
             if self.operation:
-                if accession and not any(row['accession'] == accession for row in self.history(cik, saved or {})):
-                    return {'status': 'blocked', 'reason': 'filing_outside_public_history'}
+                if accession:
+                    selected = next((row for row in self.history(cik, saved or {}) if row['accession'] == accession), None)
+                    if not selected:
+                        return {'status': 'blocked', 'reason': 'filing_outside_public_history'}
+                    if selected['form'] not in ('10-K', '10-Q'):
+                        return {'status': 'blocked', 'reason': 'unsupported_filing_form'}
                 latest = (saved or {}).get('latest_accession')
-                if not accession and latest and self.is_fresh(saved) and self.stored_report(cik, latest):
+                incomplete = needs_history_discovery(saved)
+                if not accession and latest and not incomplete and self.is_fresh(saved) and self.stored_report(cik, latest):
                     return {'status': 'already_verified', 'accession': latest, 'cik': cik}
-            if not window and saved and self.is_fresh(saved):
+            incomplete = needs_history_discovery(saved)
+            if not window and saved and self.is_fresh(saved) and (accession or not incomplete):
                 target = accession or saved.get('latest_accession')
                 report = saved.get('report', {})
                 if (report.get('requested_accession') == target
@@ -370,9 +384,24 @@ class Reader:
                 reason = self.research.availability(target_cik)
                 known = {row['accession'] for row in rows}
                 history = self.research.history(target_cik)
-                rows += [{**row, 'label': row['report_end'], 'status': 'discovered'}
+                saved = self.research.cache.report(target_cik) or {}
+                attempt = saved.get('report', {})
+                def discovered_status(row):
+                    if row['form'] not in ('10-K', '10-Q'):
+                        return 'unsupported'
+                    if (attempt.get('requested_accession') == row['accession'] and
+                            attempt.get('status') in ('blocked', 'retryable_failure', 'rejected', 'storage_limit')):
+                        return 'failed'
+                    return 'discovered'
+                rows += [{**row, 'label': row['report_end'], 'status': discovered_status(row)}
                          for row in history if row['accession'] not in known]
-                payload.update(research_mode='continuous', research_reason=reason)
+                coverage = saved.get('acquisition_plan')
+                if coverage and 'coverage_state' not in coverage:
+                    coverage = {**coverage, 'coverage_state': 'incomplete',
+                                'annual_found': sum(row['form'] in ('10-K', '20-F', '40-F') for row in history),
+                                'interim_found': sum(row['form'] == '10-Q' for row in history),
+                                'amendment_accessions': []}
+                payload.update(research_mode='continuous', research_reason=reason, coverage=coverage)
             payload['reports'] = sorted(rows, key=lambda row: (row['form'] != '6-K', row['report_end'],
                                                                row['published_on']), reverse=True)
             return 200, payload

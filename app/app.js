@@ -17,7 +17,7 @@ let section = sections.includes(location.hash.slice(1)) ? location.hash.slice(1)
 let cik = '', model = null, loadID = 0, searchID = 0;
 let navigationMode = false, currentIssuer = null, selectedTicker = null, researchInfo = null, reportList = [], lastAttempt = null;
 let publicResearchAllowed = false, publicResearchAccession = null;
-let continuousResearch = false, continuousReason = null;
+let continuousResearch = false, continuousReason = null, coverageInfo = null;
 const sourceStatuses = {
   network_disabled: 'SEC 网络访问未开启', authorization_blocked: 'SEC 拒绝访问，本轮已停止',
   rate_limited: 'SEC 限流，本轮已停止', fetch_failed: 'SEC 请求失败',
@@ -222,6 +222,8 @@ function selectIssuer(issuer, accession, official = false, version = null) {
   currentIssuer = issuer;
   selectedTicker = issuer.matched_tickers?.[0] || null;
   researchInfo = null;
+  coverageInfo = null;
+  $('coverage-state').textContent = '';
   reportList = [];
   $('company-title').textContent = issuer.label;
   $('company-meta').textContent = 'CIK ' + cik;
@@ -250,6 +252,8 @@ function selectNavigation(issuer) {
   navigationMode = true;
   cik = '';
   researchInfo = null;
+  coverageInfo = null;
+  $('coverage-state').textContent = '';
   publicResearchAllowed = false;
   continuousResearch = false;
   currentIssuer = null;
@@ -365,7 +369,7 @@ function refreshReportOptions(reports, accession) {
   reportList = reports;
   const select = $('report');
   select.replaceChildren(...reports.map(entry => {
-    const labels = {discovered: ' · 待提取', revision_pending: ' · 修订待审',
+    const labels = {discovered: ' · 待核验', failed: ' · 读取失败', unsupported: ' · 暂不支持', revision_pending: ' · 修订待审',
       needs_semantic_review: ' · 待重新核验'};
     const status = labels[entry.status] || '';
     const option = el('option', '', entry.form + ' · ' + entry.label + status);
@@ -384,12 +388,13 @@ function refreshReportOptions(reports, accession) {
 function updateResearchAction() {
   if (!continuousResearch) return;
   const selected = reportList.find(report => report.accession === $('report').value);
-  publicResearchAccession = selected?.status === 'discovered' ? selected.accession : null;
-  publicResearchAllowed = !continuousReason;
+  publicResearchAccession = ['discovered', 'failed'].includes(selected?.status) ? selected.accession : null;
+  publicResearchAllowed = !continuousReason && selected?.status !== 'unsupported';
   const button = $('research-action');
   button.hidden = !publicResearchAllowed;
   button.disabled = !publicResearchAllowed;
-  button.textContent = publicResearchAccession ? '核验所选报告' : '读取最新报告';
+  button.textContent = publicResearchAccession ? '核验所选报告' :
+    coverageInfo?.coverage_state === 'incomplete' ? '继续发现历史报告' : '读取最新报告';
   if (continuousReason) $('research-state').textContent =
     sourceStatuses[continuousReason] || '该发行人暂不可按需研究。';
   else if (publicResearchAccession) $('research-state').textContent = '这份报告已发现，财务数字尚待核验。';
@@ -400,6 +405,14 @@ function updateResearchAction() {
 function applyReportPlan(list, accession) {
   continuousResearch = published && list.research_mode === 'continuous';
   continuousReason = list.research_reason;
+  coverageInfo = list.coverage || null;
+  const coverage = coverageInfo;
+  $('coverage-state').textContent = Number.isInteger(coverage?.annual_found) && Number.isInteger(coverage?.interim_found) ?
+    ('已发现年报 ' + coverage.annual_found + '/3 · 中期报告 ' + coverage.interim_found + '/4' +
+      (coverage.coverage_state === 'incomplete' ? ' · 目录尚未查全' :
+       coverage.coverage_state === 'exhausted' && (coverage.annual_found < 3 || coverage.interim_found < 4) ? ' · 已查目录中未发现更多报告' : '') +
+      (coverage.interim_classification === 'unsupported' ? ' · 外国发行人中期报告暂不支持' : '') +
+      (coverage.amendment_accessions?.length ? ' · 修订待审 ' + coverage.amendment_accessions.length : '')) : '';
   refreshReportOptions(list.reports, accession);
   $('report').parentElement.hidden = !list.reports.length;
   $('reader-sections').hidden = !list.reports.length;
@@ -422,7 +435,12 @@ async function loadReports(accession, version) {
     applyReportPlan(list, accession);
     if (!list.reports.length) throw Error('not_found');
     if (continuousResearch && !version && list.reports.some(row => row.accession === accession &&
-        row.status === 'discovered')) return showPendingReport();
+        ['discovered', 'failed', 'unsupported'].includes(row.status))) {
+      const selected = list.reports.find(row => row.accession === accession);
+      if (selected.status === 'unsupported') { $('loading').hidden = true; return displayError(Error('unsupported')); }
+      if (selected.status === 'failed') { $('loading').hidden = true; return displayError(Error('source_unavailable')); }
+      return showPendingReport();
+    }
     const data = await readReport(cik, accession, version);
     if (id !== loadID) return;
     render(data);
@@ -675,13 +693,17 @@ async function readSelected() {
   const report = reportList.find(item => item.accession === accession);
   if (!published && report && ['discovered', 'revision_pending', 'needs_semantic_review'].includes(report.status))
     return startResearch(accession);
-  const pending = continuousResearch && report?.status === 'discovered';
+  const pending = continuousResearch && ['discovered', 'failed', 'unsupported'].includes(report?.status);
   const pinned = params.get('report') === accession ? params.get('version') : null;
   const version = published && !pending ? pinned || report?.sha256 : null;
   const id = beginLoad(accession, version);
   if (continuousResearch) {
     updateResearchAction();
-    if (pending) return showPendingReport();
+    if (pending) {
+      if (report.status === 'unsupported') { $('loading').hidden = true; return displayError(Error('unsupported')); }
+      if (report.status === 'failed') { $('loading').hidden = true; return displayError(Error('source_unavailable')); }
+      return showPendingReport();
+    }
   }
   try {
     const data = await readReport(cik, accession, version);
