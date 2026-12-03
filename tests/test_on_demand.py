@@ -1307,3 +1307,25 @@ class ForeignFilingOfflineTests(unittest.TestCase):
                     {**receipt, 'attachment': {**receipt['attachment'], 'sha256': '0' * 64}}):
             self.assertFalse(reviewed_6k(snapshot, bad)['counts_as_interim'])
         self.assertFalse(reviewed_6k(snapshot + b' ', receipt)['counts_as_interim'])
+
+
+class ReviewedSixKCoverageTests(unittest.TestCase):
+    def test_only_reviewed_financial_attachments_count_and_periods_are_deduplicated(self):
+        from hiwd_company.foreign_reports import reviewed_interim_coverage
+        snapshot = Path('data/reports/0001046179-26-000801.json').read_bytes()
+        receipt = json.loads(Path('data/reviewed-6k.json').read_bytes())
+        unrelated = {**receipt, 'classification': 'other_announcement'}
+        bad_attachment = {**receipt, 'attachment': {**receipt['attachment'], 'sha256': '0' * 64}}
+        result = reviewed_interim_coverage([(snapshot, receipt), (snapshot, receipt),
+                                            (snapshot, unrelated), (snapshot, bad_attachment)])
+        self.assertEqual(result['document_verified_periods'], 1)
+        self.assertEqual(result['financials_verified_periods'], 0)
+        self.assertEqual(result['periods'][0]['report_end'], '2026-09-30')
+        self.assertEqual(result['periods'][0]['status'], 'document_verified')
+        self.assertEqual(result['periods'][0]['accessions'], ['0001046179-26-000801'])
+
+    def test_no_reviewed_attachments_does_not_infer_interim_coverage(self):
+        from hiwd_company.foreign_reports import reviewed_interim_coverage
+        result = reviewed_interim_coverage([(b'ordinary 6-K disclosure', {})])
+        self.assertEqual(result['document_verified_periods'], 0)
+        self.assertEqual(result['financials_verified_periods'], 0)

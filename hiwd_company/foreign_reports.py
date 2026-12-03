@@ -47,3 +47,25 @@ def reviewed_6k(snapshot_bytes, receipt):
                 'attachment': attachments[0], 'periods': list(receipt['periods'])}
     except (ValueError, TypeError, KeyError, EvidenceError):
         return rejected
+
+
+def reviewed_interim_coverage(reviewed_snapshots):
+    """Count trusted reviewed financial 6-K snapshots once per issuer and period.
+
+    This operates offline on (snapshot bytes, trusted manifest) pairs. It does
+    not infer classification from a filing's form or its submission title and
+    does not count a reviewed attachment as verified financial numbers.
+    """
+    periods = {}
+    for snapshot, receipt in reviewed_snapshots:
+        result = reviewed_6k(snapshot, receipt)
+        if not result.get('counts_as_interim'):
+            continue
+        key = (result['cik'], result['report_end'])
+        periods.setdefault(key, set()).add(result['accession'])
+    return {
+        'document_verified_periods': len(periods),
+        'financials_verified_periods': 0,
+        'periods': [{'cik': cik, 'report_end': end, 'accessions': sorted(periods[(cik, end)]),
+                     'status': 'document_verified'} for cik, end in sorted(periods)],
+    }
