@@ -485,7 +485,7 @@ test('pending and failed status do not hide stale nested cache age', async () =>
     };
     await sandbox.loadCachedAnnouncements(cik, 1);
     assert.match($('announcement-state').textContent, /缓存已过期/);
-    assert.match($('announcement-state').textContent, status === 'pending' ? /研究进行中/ : /更新未完成/);
+    assert.match($('announcement-state').textContent, status === 'pending' ? /研究进行中/ : /更新失败/);
     assert.deepEqual(calls.map(call => call[0]), ['/api/research']);
   }
 });

@@ -735,7 +735,8 @@ function renderAnnouncements() {
   const freshness = age === 'stale' ? ' · 缓存已过期' :
     age === 'fresh' ? ' · 缓存有效' : ' · 缓存时效待确认';
   const activity = cache === 'pending' ? ' · 研究进行中，展示已有缓存' :
-    cache === 'failed' || cache === 'blocked' ? ' · 更新未完成，展示已有缓存' : '';
+    cache === 'failed' ? ' · 更新失败，展示已有缓存' :
+    cache === 'blocked' ? ' · 更新受限，展示已有缓存' : '';
   $('announcement-state').textContent = current.start + ' 至 ' + current.end + '（美东申报日） · ' + state +
     freshness + activity + '。事项名称来自 SEC 目录，正文请查看原文。';
   const list = $('filing-record');
