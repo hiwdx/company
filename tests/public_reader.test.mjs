@@ -456,3 +456,20 @@ test('opening announcements requests cached status only, and never posts researc
   assert.deepEqual(calls, [['/api/research', {cik}]]);
   assert.match($('announcement-state').textContent, /暂无已缓存公告/);
 });
+
+test('missing cache restores the selected filing and clears earlier announcement cards', async () => {
+  const {sandbox, $} = reader();
+  const data = filing(accession, version, '111.11');
+  sandbox.render(data);
+  sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcements: {
+    start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: [{
+      accession, form: '8-K', published_on: '2026-03-20', original_url: original(accession),
+      is_amendment: false, items: [], summary: '公司向 SEC 提交当前报告。'}]}});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.equal($('filing-record').children[0].tag, 'article');
+  sandbox.request = async () => ({status: 'not_requested'});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /暂无已缓存公告/);
+  assert.equal($('filing-record').children.length, 1);
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+});

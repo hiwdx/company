@@ -546,6 +546,7 @@ async function loadCachedAnnouncements(target, id) {
     const saved = response.cached || response;
     if (saved?.issuer?.cik !== target || !saved?.announcements) {
       researchInfo = null;
+      renderReportReference(model);
       $('announcement-state').textContent = response.status === 'pending'
         ? '公告目录核验进行中；目前没有可用缓存。' : '暂无已缓存公告；以下为所选报告及附件。';
       return;
@@ -555,7 +556,26 @@ async function loadCachedAnnouncements(target, id) {
   } catch (_) {
     if (id !== loadID || target !== cik || navigationMode) return;
     researchInfo = null;
+    renderReportReference(model);
     $('announcement-state').textContent = '公告缓存暂不可用；以下为所选报告及附件。';
+  }
+}
+
+function renderReportReference(data) {
+  const disclosures = $('filing-record');
+  disclosures.replaceChildren();
+  if (!data?.document || !data?.issuer) return;
+  const doc = data.document;
+  const link = (label, source) => sourceLink(label, source, data.issuer.cik, doc.accession);
+  const filing = el('div', 'filing'), filingText = el('div');
+  filingText.append(el('h3', '', doc.form + ' · ' + (doc.label || doc.report_end)),
+    el('p', '', '申报日 ' + doc.published_on));
+  filing.append(filingText, link('查看官方原文', doc));
+  disclosures.append(filing);
+  for (const attachment of doc.attachments || []) {
+    const node = el('p', 'attachment');
+    node.append(link(attachment.label, attachment));
+    disclosures.append(node);
   }
 }
 
@@ -622,16 +642,7 @@ function render(data) {
   gaps.replaceChildren(...missing.map(item => el('li', '', item.label + ' · ' +
     (factStatuses[item.status] || '尚未核验'))));
   gaps.hidden = !missing.length;
-  const filing = el('div', 'filing'), filingText = el('div');
-  filingText.append(el('h3', '', doc.form + ' · ' + (doc.label || doc.report_end)), el('p', '', '申报日 ' + doc.published_on));
-  filing.append(filingText, link('查看官方原文', doc));
-  const disclosures = $('filing-record');
-  disclosures.replaceChildren(filing);
-  for (const attachment of doc.attachments || []) {
-    const node = el('p', 'attachment');
-    node.append(link(attachment.label, attachment));
-    disclosures.append(node);
-  }
+  renderReportReference(data);
   if (researchInfo?.announcements) renderAnnouncements();
   else $('announcement-state').textContent = '暂无已缓存公告；以下为所选报告及附件。';
   if (published && section === 'announcements' && cik)
