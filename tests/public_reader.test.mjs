@@ -79,7 +79,7 @@ function reader() {
     functions('function sourceLink(', "\ndocument.querySelectorAll('[data-section]').forEach"),
     functions('function beginLoad(', 'function displaySecurities('),
     functions('function refreshReportOptions(', 'function researchSummary('),
-    functions('function appendNarrative(', 'async function readSelected('),
+    functions('async function loadCachedAnnouncements(', 'async function readSelected('),
     functions('async function readSelected(', '\ninitialize();'),
   ].join('\n'), sandbox);
   const loadReports = sandbox.loadReports;
@@ -401,44 +401,58 @@ test('revenue composition renders shares, units and evidence, then clears on ano
   assert.equal(calls[2][1].version, historicalVersion);
 });
 
-test('public business overview uses only linked, verified income classifications', async () => {
-  const {calls, events, sandbox, $} = reader();
-  const data = filing(accession, version, '111.11');
-  data.narrative = [{kind: 'business', text: 'UNVERIFIED TEXT', anchor: 'unverified'}];
-  data.issuer.industry = 'UNVERIFIED INDUSTRY';
-  const fact = anchor => ({source_url: original(accession), anchor, period_end: '2026-03-31'});
-  const item = (name, anchor) => ({name, fact: fact(anchor), amount: '1.00', share: '50.00'});
-  data.segment_groups = [
-    {dimension: '产品与服务', total: fact('total'), items: [item('产品', 'product'), item('服务', 'service')]},
-    {dimension: '业务分部', total: fact('total'), items: [item('业务 A', 'business')]},
-    {dimension: '地区', total: fact('total'), items: [item('地区 A', 'geography')]},
-    {dimension: 'UnknownAxis', total: fact('total'), items: [item('UNKNOWN', 'unknown')]},
-  ];
-  sandbox.render(data);
-  const overview = $('business').children;
-  assert.equal(overview.length, 4);
-  assert.match(overview[0].textContent, /尚待语义核验/);
-  assert.equal(overview[1].textContent, '报告披露的产品与服务收入分类：');
-  assert.equal(overview[1].children[0].href, original(accession) + '#product');
-  assert.equal(overview[1].children[2].href, original(accession) + '#service');
-  assert.equal(overview[2].textContent, '报告披露的业务分部收入分类：');
-  assert.equal(overview[2].children[0].href, original(accession) + '#business');
-  assert.equal(overview[3].textContent, '报告披露的地区收入分类：');
-  assert.equal(overview[3].children[0].href, original(accession) + '#geography');
-  assert.ok(!JSON.stringify(overview).includes('UNVERIFIED'));
-  assert.ok(!JSON.stringify(overview).includes('UNKNOWN'));
-
-  sandbox.reportList = [{accession, sha256: version},
-    {accession: historical, sha256: historicalVersion, status: 'financials_verified'}];
-  $('report').disabled = false;
-  $('report').value = historical;
-  sandbox.request = (path, params) => {
+test('cached official announcements are read without starting research and disclose stale coverage', async () => {
+  const {calls, sandbox, $} = reader();
+  const item = {accession, form: '8-K/A', published_on: '2026-03-20',
+    original_url: original(accession), is_amendment: true,
+    items: [{code: '2.02', label: '经营结果及财务状况'}], summary: '公司向 SEC 提交当前报告。'};
+  const foreign = {...item, accession: historical, form: '6-K', is_amendment: false,
+    original_url: original(historical), items: [], summary: '公司向 SEC 报送外国私人发行人报告。'};
+  sandbox.request = async (path, params) => {
     calls.push([path, {...params}]);
-    return filing(historical, historicalVersion, '22.22');
+    return {status: 'stale', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: [item, foreign]}};
   };
-  await events['report:change']();
-  assert.equal($('business').children.length, 1);
-  assert.match($('business').children[0].textContent, /尚待语义核验/);
-  assert.deepEqual(calls.map(call => call[0]), ['/api/reader']);
-  assert.equal(calls[0][1].version, historicalVersion);
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /2026-01-01 至 2026-03-31/);
+  assert.match($('announcement-state').textContent, /缓存已过期/);
+  const cards = $('filing-record').children;
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].children[0].children[0].textContent, '经营结果及财务状况 · 修订');
+  assert.equal(cards[0].children[1].href, original(accession));
+  assert.equal(cards[1].children[0].children[0].textContent, '外国私人发行人报告');
+  assert.equal(cards[1].children[1].href, original(historical));
+  assert.deepEqual(calls.map(c => c[0]), ['/api/research']);
+});
+
+test('announcement cache errors, invalid sources and issuer switches fail closed', async () => {
+  const {calls, sandbox, $} = reader();
+  sandbox.request = async (path, params) => {
+    calls.push([path, {...params}]);
+    return {status: 'complete', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'partial', entries: [
+        {accession, form: '8-K', published_on: '2026-03-20', items: [],
+          original_url: 'https://example.org/not-official.htm'},
+      ]}};
+  };
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /覆盖不完整/);
+  assert.match($('filing-record').children[0].textContent, /未通过校验/);
+  let resolveOld;
+  sandbox.request = () => new Promise(resolve => {resolveOld = resolve;});
+  const pending = sandbox.loadCachedAnnouncements(cik, 1);
+  sandbox.cik = '0000000001';
+  resolveOld({status: 'complete', issuer: {cik}, announcements: {entries: []}});
+  await pending;
+  assert.match($('filing-record').children[0].textContent, /未通过校验/);
+  assert.equal(calls.length, 1);
+});
+
+test('opening announcements requests cached status only, and never posts research', async () => {
+  const {calls, sandbox, $} = reader();
+  sandbox.request = async (path, params) => { calls.push([path, {...params}]); return {status: 'not_requested'}; };
+  sandbox.showSection('announcements', true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['/api/research', {cik}]]);
+  assert.match($('announcement-state').textContent, /暂无已缓存公告/);
 });

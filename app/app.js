@@ -93,6 +93,8 @@ function showSection(next, focus = false) {
     if (button.dataset.section === section) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
+  if (focus && published && section === 'announcements' && cik)
+    void loadCachedAnnouncements(cik, loadID);
   const url = model ? reportUrl(model.issuer.cik, model.document.accession, model.document.original_sha256)
     : new URL(location.href);
   url.hash = section;
@@ -536,28 +538,31 @@ async function startResearch(accession) {
   }
 }
 
+async function loadCachedAnnouncements(target, id) {
+  try {
+    // GET reads shared cache and task state only. It never starts research.
+    const response = await request('/api/research', {cik: target});
+    if (id !== loadID || target !== cik || navigationMode) return;
+    const saved = response.cached || response;
+    if (saved?.issuer?.cik !== target || !saved?.announcements) {
+      researchInfo = null;
+      $('announcement-state').textContent = response.status === 'pending'
+        ? '公告目录核验进行中；目前没有可用缓存。' : '暂无已缓存公告；以下为所选报告及附件。';
+      return;
+    }
+    researchInfo = {...saved, announcementRequestStatus: response.status};
+    renderAnnouncements();
+  } catch (_) {
+    if (id !== loadID || target !== cik || navigationMode) return;
+    researchInfo = null;
+    $('announcement-state').textContent = '公告缓存暂不可用；以下为所选报告及附件。';
+  }
+}
+
 function appendNarrative(target, kind, label, evidence, link) {
   const entry = evidence.find(item => item.kind === kind);
   if (entry) target.replaceChildren(el('p', '', entry.text), link(label, entry));
   else target.replaceChildren(el('p', 'minor', '该报告的相关内容尚未核验。'));
-}
-
-function renderVerifiedOverview(target, groups, link) {
-  const captions = {
-    '产品与服务': '报告披露的产品与服务收入分类：',
-    '业务分部': '报告披露的业务分部收入分类：',
-    '地区': '报告披露的地区收入分类：',
-  };
-  target.replaceChildren(el('p', 'minor', '主营业务及具体产品说明尚待语义核验。'));
-  for (const group of groups || []) {
-    if (!Object.hasOwn(captions, group.dimension) || !Array.isArray(group.items) || !group.items.length) continue;
-    const line = el('p', '', captions[group.dimension]);
-    group.items.forEach((item, index) => {
-      if (index) line.append(el('span', '', '、'));
-      line.append(link(item.name, item.fact));
-    });
-    target.append(line);
-  }
 }
 
 function render(data) {
@@ -578,9 +583,7 @@ function render(data) {
   unit.options[0].textContent = '亿' + currencyNames[data.currency];
   unit.options[1].textContent = '百万' + currencyNames[data.currency];
   unit.disabled = !data.rows.length;
-  if (published) {
-    renderVerifiedOverview($('business'), data.segment_groups, link);
-  } else if (issuer.industry && !data.narrative.some(item => item.kind === 'business')) {
+  if (issuer.industry && !data.narrative.some(item => item.kind === 'business')) {
     $('business').replaceChildren(el('p', '', 'SEC 行业分类 · ' + issuer.industry));
   } else {
     appendNarrative($('business'), 'business', '报告中的业务说明', data.narrative, link);
@@ -629,8 +632,10 @@ function render(data) {
     node.append(link(attachment.label, attachment));
     disclosures.append(node);
   }
-  if (researchInfo) renderAnnouncements();
-  else $('announcement-state').textContent = data.sections.announcements.label;
+  if (researchInfo?.announcements) renderAnnouncements();
+  else $('announcement-state').textContent = '暂无已缓存公告；以下为所选报告及附件。';
+  if (published && section === 'announcements' && cik)
+    void loadCachedAnnouncements(cik, loadID);
   $('media-state').textContent = data.sections.reporting.label;
   renderRows(data, link);
   $('report').value = doc.accession;
@@ -695,27 +700,56 @@ function renderRows(data, link) {
 function renderAnnouncements() {
   const current = researchInfo?.announcements;
   if (!current) return;
-  const state = current.state === 'observed' ? 'SEC 目录覆盖此窗口' : '覆盖不完整';
-  $('announcement-state').textContent = current.start + ' 至 ' + current.end + '（美东申报日） · ' + state +
-    '。事项名称来自 SEC 目录，正文请查看原文。';
-  const list = $('filing-record');
-  list.replaceChildren();
-  if (!current.entries.length) {
-    list.append(el('p', 'minor', current.state === 'observed'
-      ? '此次目录观察范围内未找到 8-K 或 6-K。' : '当前可读目录中未找到公告，覆盖仍待核验。'));
+  const day = /^\\d{4}-\\d{2}-\\d{2}$/;
+  const startTime = day.test(current.start || '') ? Date.parse(current.start + 'T00:00:00Z') : NaN;
+  const endTime = day.test(current.end || '') ? Date.parse(current.end + 'T00:00:00Z') : NaN;
+  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime - startTime !== 89 * 86400000) {
+    $('announcement-state').textContent = '公告缓存时间窗无效，暂不可展示。';
+    $('filing-record').replaceChildren();
     return;
   }
-  for (const entry of current.entries) {
-    const card = el('article', 'filing'), copy = el('div');
-    const codes = entry.items.filter(item => item.code !== '9.01');
-    const title = codes[0]?.label || (entry.form.startsWith('6-K') ? '外国私人发行人报告' : '当前报告');
-    const codeText = entry.items.map(item => item.code + ' ' + item.label).join(' · ');
-    copy.append(el('h3', '', title + (entry.is_amendment ? ' · 修订' : '')),
-      el('p', 'filing-meta', entry.form + ' · ' + entry.published_on),
-      el('p', '', codeText ? 'SEC 事项分类：' + codeText : entry.summary));
-    card.append(copy, sourceLink('查看 SEC 原文', entry, cik, entry.accession));
-    list.append(card);
+  const cache = researchInfo.announcementRequestStatus || researchInfo.status;
+  const stale = cache === 'stale' || researchInfo.freshness === 'stale';
+  const state = current.state === 'observed' ? '该时间窗内目录已覆盖' : '该时间窗内目录覆盖不完整';
+  const freshness = stale ? ' · 缓存已过期' :
+    cache === 'pending' ? ' · 研究进行中，展示已有缓存' :
+    cache === 'failed' || cache === 'blocked' ? ' · 更新未完成，展示已有缓存' : ' · 已缓存目录';
+  $('announcement-state').textContent = current.start + ' 至 ' + current.end + '（美东申报日） · ' + state +
+    freshness + '。事项名称来自 SEC 目录，正文请查看原文。';
+  const list = $('filing-record');
+  list.replaceChildren();
+  if (!Array.isArray(current.entries)) {
+    list.append(el('p', 'minor', '公告缓存格式无效，暂不可展示。'));
+    return;
   }
+  if (!current.entries.length) {
+    list.append(el('p', 'minor', current.state === 'observed'
+      ? '该时间窗的已覆盖目录中未找到 8-K 或 6-K。' : '当前可读目录中未找到公告，覆盖仍待核验。'));
+    return;
+  }
+  let omitted = 0;
+  for (const entry of current.entries) {
+    try {
+      if (!Array.isArray(entry.items) || !['8-K', '8-K/A', '6-K', '6-K/A'].includes(entry.form)
+          || !/^\\d{10}-\\d{2}-\\d{6}$/.test(entry.accession || '')
+          || !day.test(entry.published_on || '') || entry.published_on < current.start || entry.published_on > current.end
+          || !!entry.is_amendment !== entry.form.endsWith('/A'))
+        throw Error('invalid announcement');
+      const source = sourceLink('查看 SEC 原文', entry, cik, entry.accession);
+      const card = el('article', 'filing'), copy = el('div');
+      const codes = entry.items.filter(item => item.code !== '9.01');
+      const title = codes[0]?.label || (entry.form.startsWith('6-K') ? '外国私人发行人报告' : '当前报告');
+      const codeText = entry.items.map(item => item.code + ' ' + item.label).join(' · ');
+      copy.append(el('h3', '', title + (entry.is_amendment ? ' · 修订' : '')),
+        el('p', 'filing-meta', entry.form + ' · ' + entry.published_on),
+        el('p', '', codeText ? 'SEC 事项分类：' + codeText : entry.summary));
+      card.append(copy, source);
+      list.append(card);
+    } catch (_) {
+      omitted++;
+    }
+  }
+  if (omitted) list.append(el('p', 'minor', '部分公告来源未通过校验，已隐藏。'));
 }
 
 async function readSelected() {
