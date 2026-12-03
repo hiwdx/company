@@ -116,10 +116,12 @@ h3 {
   color:var(--bg);
   border-radius:14px;
   z-index:10;
-  transform:translateY(-180%)
+  transform:translateY(-200%);
+  clip-path:inset(50%)
 }
-.skip:focus {
-  transform:none
+.skip:focus-visible {
+  transform:none;
+  clip-path:none
 }
 .topbar {
   min-height:124px;
@@ -931,7 +933,7 @@ main { flex:1 0 auto; }
 .opening { padding:48px 0 32px; }
 h1 { font-size:clamp(36px, 3vw, 44px); font-weight:540; line-height:1.18; letter-spacing:-.035em; margin:0 0 12px; overflow-wrap:anywhere; }
 h1:focus:not(:focus-visible) { outline:none; }
-h1:focus-visible { outline:none; text-decoration:underline; text-decoration-color:var(--link); text-decoration-thickness:2px; text-underline-offset:6px; }
+
 .intro { font-size:16px; line-height:1.5; }
 .company-meta { margin-top:8px; color:var(--muted); font-size:13px; font-weight:400; }
 .report-line { justify-content:flex-start; flex-wrap:wrap; margin-top:24px; }
@@ -974,3 +976,17 @@ table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
 #provenance-mode:empty { display:none; }
 .source-state { background:none; padding:0; color:var(--secondary); }
 @media(max-width:540px) { .source-state { margin-top:8px; } }
+
+/* Issuer heading and report controls */
+.opening h1 { margin-bottom:6px; }
+.opening .company-meta { margin-top:4px; }
+.report-line { display:flex; gap:12px; align-items:center; }
+.report-picker select, .research-action { min-height:44px; border-radius:10px; font-size:14px; font-weight:400; }
+#research-state { flex-basis:100%; margin:0; }
+.source-state { font-size:13px; white-space:normal; }
+@media(max-width:540px) {
+  .report-line { flex-direction:column; align-items:stretch; gap:12px; }
+  .report-picker { width:100%; }
+  .research-action { align-self:flex-start; }
+  .source-state { margin-top:0; }
+}

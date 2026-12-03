@@ -224,7 +224,7 @@ function selectIssuer(issuer, accession, official = false, version = null) {
   researchInfo = null;
   reportList = [];
   $('company-title').textContent = issuer.label;
-  $('company-meta').textContent = '发行人 · CIK ' + cik;
+  $('company-meta').textContent = 'CIK ' + cik;
   displaySecurities(issuer);
   $('search-results').hidden = true;
   publicResearchAllowed = published && official && issuer.research_available === true;
@@ -524,7 +524,7 @@ function render(data) {
   const {document: doc, issuer} = data;
   const link = (label, source) => sourceLink(label, source, issuer.cik, doc.accession);
   $('company-title').textContent = issuer.label;
-  $('company-meta').textContent = '发行人 · CIK ' + issuer.cik;
+  $('company-meta').textContent = 'CIK ' + issuer.cik;
   displaySecurities(issuer);
   $('summary-period').textContent = doc.form + ' · ' + doc.report_end;
   const mode = data.acquisition_mode === 'sec_on_demand' ? 'SEC 按需核验' :

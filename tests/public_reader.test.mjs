@@ -302,3 +302,28 @@ test('a failed report read remains distinguishable from an empty issuer', () => 
   assert.equal($('retry').hidden, false);
   assert.match($('error-description').textContent, /校验失败/);
 });
+
+test('opening an issuer moves focus away from the search field for single and multiple results', async () => {
+  for (const count of [1, 2]) {
+    const nodes = {};
+    const node = () => ({hidden: false, value: '', textContent: '', children: [],
+      replaceChildren() { this.children = []; },
+      append(child) { this.children.push(child); },
+      addEventListener(_event, handler) { this.handler = handler; },
+      querySelector() { return this.children[0]?.children[0]; },
+      focus() { focused = this; }});
+    const $ = id => nodes[id] ||= node();
+    let focused;
+    $('company-query').value = 'test';
+    const issuer = {name: 'Example', securities: [{ticker: 'TEST', exchange: 'NYSE', type: '普通股'}]};
+    const ctx = {$, searchID: 0, published: true, sourceStatuses: {},
+      request: async () => ({scope: 'sec_directory', candidates: Array(count).fill(issuer)}),
+      selectIssuer() {}, selectNavigation() {}, el: () => node()};
+    runInNewContext(functions('async function findCompanies(', "\n$('search-form').addEventListener"), ctx);
+    await ctx.findCompanies({preventDefault() {}});
+    if (count > 1) $('search-results').children[0].children[0].handler();
+    assert.equal(focused, $('company-title'));
+    assert.equal($('company-title').tabIndex, -1);
+    assert.notEqual(focused, $('company-query'));
+  }
+});
