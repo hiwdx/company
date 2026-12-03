@@ -79,7 +79,7 @@ function reader() {
     functions('function sourceLink(', "\ndocument.querySelectorAll('[data-section]').forEach"),
     functions('function beginLoad(', 'function displaySecurities('),
     functions('function refreshReportOptions(', 'function researchSummary('),
-    functions('function appendNarrative(', 'async function readSelected('),
+    functions('async function loadCachedAnnouncements(', 'async function readSelected('),
     functions('async function readSelected(', '\ninitialize();'),
   ].join('\n'), sandbox);
   const loadReports = sandbox.loadReports;
@@ -399,4 +399,140 @@ test('revenue composition renders shares, units and evidence, then clears on ano
   assert.equal(lines[0].textContent, '该报告的收入构成尚未核验。');
   assert.deepEqual(calls.map(call => call[0]), ['/api/reader', '/api/reader', '/api/reader']);
   assert.equal(calls[2][1].version, historicalVersion);
+});
+
+test('cached official announcements are read without starting research and disclose stale coverage', async () => {
+  const {calls, sandbox, $} = reader();
+  const item = {accession, form: '8-K/A', published_on: '2026-03-20',
+    original_url: original(accession), is_amendment: true,
+    items: [{code: '2.02', label: '经营结果及财务状况'}], summary: '公司向 SEC 提交当前报告。'};
+  const foreign = {...item, accession: historical, form: '6-K', is_amendment: false,
+    original_url: original(historical), items: [], summary: '公司向 SEC 报送外国私人发行人报告。'};
+  sandbox.request = async (path, params) => {
+    calls.push([path, {...params}]);
+    return {status: 'stale', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: [item, foreign]}};
+  };
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /2026-01-01 至 2026-03-31/);
+  assert.match($('announcement-state').textContent, /缓存已过期/);
+  const cards = $('filing-record').children;
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].children[0].children[0].textContent, '经营结果及财务状况 · 修订');
+  assert.equal(cards[0].children[1].href, original(accession));
+  assert.equal(cards[1].children[0].children[0].textContent, '外国私人发行人报告');
+  assert.equal(cards[1].children[1].href, original(historical));
+  assert.deepEqual(calls.map(c => c[0]), ['/api/research']);
+});
+
+test('announcement cache errors, invalid sources and issuer switches fail closed', async () => {
+  const {calls, sandbox, $} = reader();
+  sandbox.request = async (path, params) => {
+    calls.push([path, {...params}]);
+    return {status: 'complete', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'partial', entries: [
+        {accession, form: '8-K', published_on: '2026-03-20', items: [],
+          original_url: 'https://example.org/not-official.htm'},
+      ]}};
+  };
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /全部公告来源校验失败/);
+  assert.equal($('filing-record').children.length, 0);
+  let resolveOld;
+  sandbox.request = () => new Promise(resolve => {resolveOld = resolve;});
+  const pending = sandbox.loadCachedAnnouncements(cik, 1);
+  sandbox.cik = '0000000001';
+  resolveOld({status: 'complete', issuer: {cik}, announcements: {entries: []}});
+  await pending;
+  assert.match($('announcement-state').textContent, /全部公告来源校验失败/);
+  assert.equal(calls.length, 1);
+});
+
+test('opening announcements requests cached status only, and never posts research', async () => {
+  const {calls, sandbox, $} = reader();
+  sandbox.request = async (path, params) => { calls.push([path, {...params}]); return {status: 'not_requested'}; };
+  sandbox.showSection('announcements', true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['/api/research', {cik}]]);
+  assert.match($('announcement-state').textContent, /暂无已缓存公告/);
+});
+
+test('missing cache restores the selected filing and clears earlier announcement cards', async () => {
+  const {sandbox, $} = reader();
+  const data = filing(accession, version, '111.11');
+  sandbox.render(data);
+  sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcements: {
+    start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: [{
+      accession, form: '8-K', published_on: '2026-03-20', original_url: original(accession),
+      is_amendment: false, items: [], summary: '公司向 SEC 提交当前报告。'}]}});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.equal($('filing-record').children[0].tag, 'article');
+  sandbox.request = async () => ({status: 'not_requested'});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /暂无已缓存公告/);
+  assert.equal($('filing-record').children.length, 1);
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+});
+
+test('pending and failed status do not hide stale nested cache age', async () => {
+  for (const status of ['pending', 'failed']) {
+    const {sandbox, $, calls} = reader();
+    const cached = {status: 'complete', freshness: 'fresh', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: []}};
+    sandbox.request = async (path, params) => {
+      calls.push([path, {...params}]);
+      return {status, cached, announcement_cache_freshness: 'stale'};
+    };
+    await sandbox.loadCachedAnnouncements(cik, 1);
+    assert.match($('announcement-state').textContent, /缓存已过期/);
+    assert.match($('announcement-state').textContent, status === 'pending' ? /研究进行中/ : /更新失败/);
+    assert.deepEqual(calls.map(call => call[0]), ['/api/research']);
+  }
+});
+
+test('invalid window, malformed entries and all-invalid sources restore report and attachments', async () => {
+  for (const kind of ['window', 'format', 'sources']) {
+    const {sandbox, $} = reader();
+    const data = filing(accession, version, '111.11');
+    data.document.attachments = [{label: '财报附件', url: original(accession)}];
+    sandbox.render(data);
+    const announcement = {start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: []};
+    if (kind === 'window') announcement.start = '2026-03-30';
+    if (kind === 'format') announcement.entries = 'invalid';
+    if (kind === 'sources') announcement.entries = [{accession, form: '8-K', published_on: '2026-03-20',
+      original_url: 'https://invalid.example/filing.htm', is_amendment: false, items: []}];
+    sandbox.request = async () => ({status: 'complete', issuer: {cik},
+      announcements: announcement, announcement_cache_freshness: 'fresh'});
+    await sandbox.loadCachedAnnouncements(cik, 1);
+    assert.match($('announcement-state').textContent, kind === 'window' ? /时间窗无效/ :
+      kind === 'format' ? /格式无效/ : /全部公告来源校验失败/);
+    const refs = $('filing-record').children;
+    assert.equal(refs.length, 2);
+    assert.equal(refs[0].children[1].href, original(accession));
+    assert.equal(refs[1].children[0].href, original(accession));
+  }
+});
+
+test('partially invalid announcements retain valid entries with an explicit omission warning', async () => {
+  const {sandbox, $} = reader();
+  const valid = {accession, form: '8-K', published_on: '2026-03-20', original_url: original(accession),
+    is_amendment: false, items: [], summary: '公司向 SEC 提交当前报告。'};
+  sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcement_cache_freshness: 'fresh',
+    announcements: {start: '2026-01-01', end: '2026-03-31', state: 'observed',
+      entries: [valid, {...valid, original_url: 'https://invalid.example/bad.htm'}]}});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /部分公告来源未通过校验/);
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  assert.match($('filing-record').children[1].textContent, /已隐藏/);
+});
+
+test('malformed announcement objects recover the report instead of saying there is no cache', async () => {
+  for (const bad of [null, 'invalid', []]) {
+    const {sandbox, $} = reader();
+    sandbox.render(filing(accession, version, '111.11'));
+    sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcements: bad});
+    await sandbox.loadCachedAnnouncements(cik, 1);
+    assert.match($('announcement-state').textContent, /公告缓存格式无效/);
+    assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  }
 });
