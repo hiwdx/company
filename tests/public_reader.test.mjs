@@ -436,15 +436,15 @@ test('announcement cache errors, invalid sources and issuer switches fail closed
       ]}};
   };
   await sandbox.loadCachedAnnouncements(cik, 1);
-  assert.match($('announcement-state').textContent, /覆盖不完整/);
-  assert.match($('filing-record').children[0].textContent, /未通过校验/);
+  assert.match($('announcement-state').textContent, /全部公告来源校验失败/);
+  assert.equal($('filing-record').children.length, 0);
   let resolveOld;
   sandbox.request = () => new Promise(resolve => {resolveOld = resolve;});
   const pending = sandbox.loadCachedAnnouncements(cik, 1);
   sandbox.cik = '0000000001';
   resolveOld({status: 'complete', issuer: {cik}, announcements: {entries: []}});
   await pending;
-  assert.match($('filing-record').children[0].textContent, /未通过校验/);
+  assert.match($('announcement-state').textContent, /全部公告来源校验失败/);
   assert.equal(calls.length, 1);
 });
 
@@ -472,4 +472,56 @@ test('missing cache restores the selected filing and clears earlier announcement
   assert.match($('announcement-state').textContent, /暂无已缓存公告/);
   assert.equal($('filing-record').children.length, 1);
   assert.equal($('filing-record').children[0].children[1].href, original(accession));
+});
+
+test('pending and failed status do not hide stale nested cache age', async () => {
+  for (const status of ['pending', 'failed']) {
+    const {sandbox, $, calls} = reader();
+    const cached = {status: 'complete', freshness: 'fresh', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: []}};
+    sandbox.request = async (path, params) => {
+      calls.push([path, {...params}]);
+      return {status, cached, announcement_cache_freshness: 'stale'};
+    };
+    await sandbox.loadCachedAnnouncements(cik, 1);
+    assert.match($('announcement-state').textContent, /缓存已过期/);
+    assert.match($('announcement-state').textContent, status === 'pending' ? /研究进行中/ : /更新未完成/);
+    assert.deepEqual(calls.map(call => call[0]), ['/api/research']);
+  }
+});
+
+test('invalid window, malformed entries and all-invalid sources restore report and attachments', async () => {
+  for (const kind of ['window', 'format', 'sources']) {
+    const {sandbox, $} = reader();
+    const data = filing(accession, version, '111.11');
+    data.document.attachments = [{label: '财报附件', url: original(accession)}];
+    sandbox.render(data);
+    const announcement = {start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: []};
+    if (kind === 'window') announcement.start = '2026-03-30';
+    if (kind === 'format') announcement.entries = 'invalid';
+    if (kind === 'sources') announcement.entries = [{accession, form: '8-K', published_on: '2026-03-20',
+      original_url: 'https://invalid.example/filing.htm', is_amendment: false, items: []}];
+    sandbox.request = async () => ({status: 'complete', issuer: {cik},
+      announcements: announcement, announcement_cache_freshness: 'fresh'});
+    await sandbox.loadCachedAnnouncements(cik, 1);
+    assert.match($('announcement-state').textContent, kind === 'window' ? /时间窗无效/ :
+      kind === 'format' ? /格式无效/ : /全部公告来源校验失败/);
+    const refs = $('filing-record').children;
+    assert.equal(refs.length, 2);
+    assert.equal(refs[0].children[1].href, original(accession));
+    assert.equal(refs[1].children[0].href, original(accession));
+  }
+});
+
+test('partially invalid announcements retain valid entries with an explicit omission warning', async () => {
+  const {sandbox, $} = reader();
+  const valid = {accession, form: '8-K', published_on: '2026-03-20', original_url: original(accession),
+    is_amendment: false, items: [], summary: '公司向 SEC 提交当前报告。'};
+  sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcement_cache_freshness: 'fresh',
+    announcements: {start: '2026-01-01', end: '2026-03-31', state: 'observed',
+      entries: [valid, {...valid, original_url: 'https://invalid.example/bad.htm'}]}});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /部分公告来源未通过校验/);
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  assert.match($('filing-record').children[1].textContent, /已隐藏/);
 });

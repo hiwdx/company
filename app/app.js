@@ -551,7 +551,8 @@ async function loadCachedAnnouncements(target, id) {
         ? '公告目录核验进行中；目前没有可用缓存。' : '暂无已缓存公告；以下为所选报告及附件。';
       return;
     }
-    researchInfo = {...saved, announcementRequestStatus: response.status};
+    researchInfo = {...saved, announcementRequestStatus: response.status,
+      announcementCacheFreshness: response.announcement_cache_freshness};
     renderAnnouncements();
   } catch (_) {
     if (id !== loadID || target !== cik || navigationMode) return;
@@ -715,22 +716,25 @@ function renderAnnouncements() {
   const startTime = day.test(current.start || '') ? Date.parse(current.start + 'T00:00:00Z') : NaN;
   const endTime = day.test(current.end || '') ? Date.parse(current.end + 'T00:00:00Z') : NaN;
   if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime - startTime !== 89 * 86400000) {
-    $('announcement-state').textContent = '公告缓存时间窗无效，暂不可展示。';
-    $('filing-record').replaceChildren();
+    renderReportReference(model);
+    $('announcement-state').textContent = '公告缓存时间窗无效；以下为所选报告及附件。';
     return;
   }
   const cache = researchInfo.announcementRequestStatus || researchInfo.status;
-  const stale = cache === 'stale' || researchInfo.freshness === 'stale';
+  const age = researchInfo.announcementCacheFreshness ||
+    (cache === 'stale' || researchInfo.freshness === 'stale' ? 'stale' : 'unknown');
   const state = current.state === 'observed' ? '该时间窗内目录已覆盖' : '该时间窗内目录覆盖不完整';
-  const freshness = stale ? ' · 缓存已过期' :
-    cache === 'pending' ? ' · 研究进行中，展示已有缓存' :
-    cache === 'failed' || cache === 'blocked' ? ' · 更新未完成，展示已有缓存' : ' · 已缓存目录';
+  const freshness = age === 'stale' ? ' · 缓存已过期' :
+    age === 'fresh' ? ' · 缓存有效' : ' · 缓存时效待确认';
+  const activity = cache === 'pending' ? ' · 研究进行中，展示已有缓存' :
+    cache === 'failed' || cache === 'blocked' ? ' · 更新未完成，展示已有缓存' : '';
   $('announcement-state').textContent = current.start + ' 至 ' + current.end + '（美东申报日） · ' + state +
-    freshness + '。事项名称来自 SEC 目录，正文请查看原文。';
+    freshness + activity + '。事项名称来自 SEC 目录，正文请查看原文。';
   const list = $('filing-record');
   list.replaceChildren();
   if (!Array.isArray(current.entries)) {
-    list.append(el('p', 'minor', '公告缓存格式无效，暂不可展示。'));
+    renderReportReference(model);
+    $('announcement-state').textContent = '公告缓存格式无效；以下为所选报告及附件。';
     return;
   }
   if (!current.entries.length) {
@@ -760,7 +764,15 @@ function renderAnnouncements() {
       omitted++;
     }
   }
-  if (omitted) list.append(el('p', 'minor', '部分公告来源未通过校验，已隐藏。'));
+  if (omitted === current.entries.length) {
+    renderReportReference(model);
+    $('announcement-state').textContent = '全部公告来源校验失败；以下为所选报告及附件。';
+    return;
+  }
+  if (omitted) {
+    $('announcement-state').textContent += ' 部分公告来源未通过校验，已隐藏。';
+    list.append(el('p', 'minor', '部分公告来源未通过校验，已隐藏。'));
+  }
 }
 
 async function readSelected() {

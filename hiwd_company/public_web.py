@@ -41,6 +41,23 @@ def needs_history_discovery(saved):
     return plan.get('coverage_state') in (None, 'incomplete')
 
 
+def announcement_cache_freshness(result, clock):
+    """Classify the saved directory independently of an active task's status."""
+    if not isinstance(result, dict):
+        return None
+    saved = result.get('cached') if 'cached' in result else result
+    if not isinstance(saved, dict) or not isinstance(saved.get('announcements'), dict):
+        return None
+    try:
+        observed = datetime.fromisoformat(saved['observed_at'])
+        age = clock() - observed
+        if age.total_seconds() < 0:
+            return 'unknown'
+        return 'stale' if age >= RESULT_TTL else 'fresh'
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return 'unknown'
+
+
 class PublicResearch(Research):
     """Shared SEC cache with persistent daily budgets and issuer cooldowns."""
     REQUEST_WINDOW_SECONDS = 195
@@ -553,6 +570,9 @@ class PublicWeb:
                 return send(404, {'status': 'not_found'})
             try:
                 result = self.research.status(cik, accession) if accession is not None else self.research.status(cik)
+                freshness = announcement_cache_freshness(result, getattr(self.research, 'clock', lambda: None))
+                if freshness is not None:
+                    result = {**result, 'announcement_cache_freshness': freshness}
                 return send(200, result)
             except (sqlite3.Error, OSError):
                 return send(503, {'status': 'storage_limit'})

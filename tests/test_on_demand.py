@@ -211,6 +211,41 @@ class PublicSECResearchE2ETests(unittest.TestCase):
 
         return Transport()
 
+    def test_pending_and_failed_status_report_cached_announcement_age_without_network(self):
+        from concurrent.futures import Future
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [datetime.fromisoformat(STAMP)]
+            root = Path(tmp)
+            research = Research(root / 'cache.sqlite', clock=lambda: now[0])
+            self.addCleanup(research.close)
+            cached = {'status': 'complete', 'freshness': 'fresh', 'issuer': {'cik': CIK},
+                      'observed_at': STAMP, 'announcements': {'start': '2026-08-30',
+                          'end': '2026-11-27', 'state': 'observed', 'entries': []}}
+            research.cache.save_report(CIK, cached)
+            app = PublicWeb(Reader(build(), Store(root / 'published.sqlite'), research),
+                            ('company.hiwd.com',), research=research)
+            task = Future()
+            research.tasks[CIK] = task
+            with patch.object(research.source, 'fetch', side_effect=AssertionError('unexpected SEC request')) as fetch:
+                status, pending = self.response_app(app, '/api/research', query={'cik': CIK})
+                self.assertEqual((status, pending['status'], pending['announcement_cache_freshness']),
+                                 (200, 'pending', 'fresh'))
+                now[0] += timedelta(hours=6)
+                status, pending = self.response_app(app, '/api/research', query={'cik': CIK})
+                self.assertEqual((status, pending['status'], pending['announcement_cache_freshness']),
+                                 (200, 'pending', 'stale'))
+                task.set_exception(SourceUnavailable('fetch_failed'))
+                status, failed = self.response_app(app, '/api/research', query={'cik': CIK})
+                self.assertEqual((status, failed['status'], failed['announcement_cache_freshness']),
+                                 (200, 'failed', 'stale'))
+                self.assertEqual(failed['cached']['freshness'], 'fresh')
+                fetch.assert_not_called()
+            from hiwd_company.public_web import announcement_cache_freshness
+            self.assertEqual(announcement_cache_freshness({'cached': {**cached, 'observed_at': 'bad'}},
+                                                           lambda: now[0]), 'unknown')
+            self.assertEqual(announcement_cache_freshness({'cached': {**cached,
+                'observed_at': (now[0] + timedelta(seconds=1)).isoformat()}}, lambda: now[0]), 'unknown')
+
     def test_continuous_operation_admits_multiple_issuers_and_explicit_historical_reports(self):
         prior = {**FILING, 'accessionNumber': f'{CIK}-25-000003', 'filingDate': '2025-11-09',
                  'reportDate': '2025-09-30', 'primaryDocument': 'prior.htm'}
