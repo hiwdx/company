@@ -4,6 +4,7 @@ COPY hiwd_company hiwd_company
 COPY data data
 COPY docs/evidence docs/evidence
 COPY deployment/publication.json deployment/publication.json
+COPY deployment/revenue-whitelist.json deployment/revenue-whitelist.json
 RUN python -B -m hiwd_company.publication --output /approved.json
 
 FROM python:3.13-slim-bookworm
