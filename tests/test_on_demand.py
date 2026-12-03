@@ -1220,3 +1220,112 @@ class DiscoveryTests(unittest.TestCase):
                 server.server_close()
                 thread.join()
                 research.close()
+
+
+class ForeignFilingOfflineTests(unittest.TestCase):
+    """Synthetic XBRL exercises the foreign path without contacting SEC."""
+
+    def foreign_inputs(self, basis='IFRS as issued by IASB'):
+        html = financial_document().decode().replace('>10-K</ix:nonNumeric>', '>20-F</ix:nonNumeric>')
+        html = html.replace('</ix:hidden>', '<ix:nonNumeric name="dei:AccountingStandardsUsed" '
+                            'contextRef="year">' + basis + '</ix:nonNumeric></ix:hidden>')
+        facts = companyfacts()
+        filing = {**FILING, 'form': '20-F'}
+        if basis == 'IFRS as issued by IASB':
+            html = html.replace('us-gaap:', 'ifrs-full:').replace('ifrs-full:Revenues', 'ifrs-full:Revenue')
+            html = html.replace('iso4217:USD', 'iso4217:TWD')
+            tags = facts['facts'].pop('us-gaap')
+            tags['Revenue'] = tags.pop('Revenues')
+            facts['facts']['ifrs-full'] = tags
+            for item in tags.values():
+                item['units']['TWD'] = item['units'].pop('USD')
+        for tags in facts['facts'].values():
+            for item in tags.values():
+                for points in item['units'].values():
+                    for point in points:
+                        point['form'] = '20-F'
+        return filing, html.encode(), facts
+
+    def run_foreign(self, filing, html, facts):
+        from hiwd_company.parse_worker import parse_offline_20f_in_worker
+        raw = json.dumps(facts).encode()
+        return parse_offline_20f_in_worker(ISSUER, filing, html, raw, observed_at=STAMP,
+                                          companyfacts_sha256=sha256(raw).hexdigest())
+
+    def test_ifrs_20f_currency_units_sources_and_facts(self):
+        filing, html, facts = self.foreign_inputs()
+        result = validate_dataset(self.run_foreign(filing, html, facts))
+        self.assertEqual(result['document']['accounting_standard'], 'IFRS_IASB')
+        self.assertEqual(result['document']['currency'], 'TWD')
+        self.assertEqual({row['metric'] for row in result['facts']}, {'revenue', 'assets'})
+        for row in result['facts']:
+            self.assertEqual((row['currency'], row['unit'], row['scale']), ('TWD', 'TWD', 6))
+            self.assertEqual(row['original_sha256'], sha256(html).hexdigest())
+            self.assertEqual(row['version'], ACC)
+
+    def test_us_gaap_20f_is_separate(self):
+        filing, html, facts = self.foreign_inputs('U.S. GAAP')
+        result = validate_dataset(self.run_foreign(filing, html, facts))
+        self.assertEqual(result['document']['accounting_standard'], 'US_GAAP')
+        self.assertEqual(result['document']['currency'], 'USD')
+        self.assertEqual(len(result['facts']), 2)
+
+    def test_ambiguous_basis_and_other_form_fail_closed(self):
+        filing, html, facts = self.foreign_inputs()
+        ambiguous = html.replace(b'</ix:hidden>', b'<ix:nonNumeric name="dei:AccountingStandardsUsed" '
+                                 b'contextRef="year">U.S. GAAP</ix:nonNumeric></ix:hidden>')
+        with self.assertRaisesRegex(EvidenceError, 'unverified_foreign_accounting_basis'):
+            self.run_foreign(filing, ambiguous, facts)
+        with self.assertRaisesRegex(EvidenceError, 'unsupported_filing_form'):
+            self.run_foreign({**filing, 'form': '6-K'}, html, facts)
+
+    def test_public_parser_does_not_enable_20f(self):
+        filing, html, facts = self.foreign_inputs()
+        raw = json.dumps(facts).encode()
+        with self.assertRaisesRegex(EvidenceError, 'unsupported_filing_form'):
+            parse_in_worker(ISSUER, filing, html, raw, observed_at=STAMP,
+                            companyfacts_sha256=sha256(raw).hexdigest())
+
+    def test_wrong_crosscheck_suppresses_unverified_fact(self):
+        filing, html, facts = self.foreign_inputs()
+        facts['facts']['ifrs-full']['Revenue']['units']['TWD'][0]['val'] = 1
+        result = self.run_foreign(filing, html, facts)
+        self.assertEqual({row['metric'] for row in result['facts']}, {'assets'})
+        self.assertEqual(result['metric_outcomes'][0]['status'], 'companyfacts_mismatch')
+
+    def test_reviewed_6k_and_unreviewed_or_tampered_receipts(self):
+        from hiwd_company.foreign_reports import reviewed_6k
+        snapshot = Path('data/reports/0001046179-26-000801.json').read_bytes()
+        receipt = json.loads(Path('data/reviewed-6k.json').read_bytes())
+        result = reviewed_6k(snapshot, receipt)
+        self.assertEqual(result['status'], 'reviewed_financial_attachment')
+        self.assertTrue(result['counts_as_interim'])
+        self.assertFalse(result['numeric_facts_verified'])
+        self.assertEqual((result['currency'], result['accounting_standard']), ('TWD', 'IAS34_TAIWAN_FSC'))
+        for bad in ({**receipt, 'classification': 'other_announcement'},
+                    {**receipt, 'snapshot_sha256': '0' * 64},
+                    {**receipt, 'attachment': {**receipt['attachment'], 'sha256': '0' * 64}}):
+            self.assertFalse(reviewed_6k(snapshot, bad)['counts_as_interim'])
+        self.assertFalse(reviewed_6k(snapshot + b' ', receipt)['counts_as_interim'])
+
+
+class ReviewedSixKCoverageTests(unittest.TestCase):
+    def test_only_reviewed_financial_attachments_count_and_periods_are_deduplicated(self):
+        from hiwd_company.foreign_reports import reviewed_interim_coverage
+        snapshot = Path('data/reports/0001046179-26-000801.json').read_bytes()
+        receipt = json.loads(Path('data/reviewed-6k.json').read_bytes())
+        unrelated = {**receipt, 'classification': 'other_announcement'}
+        bad_attachment = {**receipt, 'attachment': {**receipt['attachment'], 'sha256': '0' * 64}}
+        result = reviewed_interim_coverage([(snapshot, receipt), (snapshot, receipt),
+                                            (snapshot, unrelated), (snapshot, bad_attachment)])
+        self.assertEqual(result['document_verified_periods'], 1)
+        self.assertEqual(result['financials_verified_periods'], 0)
+        self.assertEqual(result['periods'][0]['report_end'], '2026-09-30')
+        self.assertEqual(result['periods'][0]['status'], 'document_verified')
+        self.assertEqual(result['periods'][0]['accessions'], ['0001046179-26-000801'])
+
+    def test_no_reviewed_attachments_does_not_infer_interim_coverage(self):
+        from hiwd_company.foreign_reports import reviewed_interim_coverage
+        result = reviewed_interim_coverage([(b'ordinary 6-K disclosure', {})])
+        self.assertEqual(result['document_verified_periods'], 0)
+        self.assertEqual(result['financials_verified_periods'], 0)

@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "classification": "reviewed_financial_statements",
+  "snapshot_sha256": "ff92c1ddc5794c0432c5f9e248b5465c8257236f18543fa710290a4a27e89e8a",
+  "review_record": "docs/phase-1b-reconciliation.md",
+  "cik": "0001046179",
+  "accession": "0001046179-26-000801",
+  "original_sha256": "f55a0ad8aef34eefb09bf0b337dc755efc4c918f2a58495b11ee6a200ef905dd",
+  "report_end": "2026-09-30",
+  "currency": "TWD",
+  "accounting_standard": "IAS34_TAIWAN_FSC",
+  "periods": [
+    "quarter",
+    "year_to_date"
+  ],
+  "attachment": {
+    "url": "https://www.sec.gov/Archives/edgar/data/1046179/000104617926000801/a2026q3consolidatedreport-.htm",
+    "sha256": "8b60d2a0e39d82f9d38f6073b302e9a292526730d1a3c6e9a0b356dd74ba096a"
+  }
+}

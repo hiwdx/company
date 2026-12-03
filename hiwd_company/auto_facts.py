@@ -103,7 +103,8 @@ def fiscal_focus(parsed, cik):
 
 def scan(parsed, cik, concepts, namespace, metrics):
     table_types = [statement_types(rows) for rows in parsed.visible_tables]
-    metric_for = {concept: metric.key for metric in metrics for concept in metric.gaap}
+    metric_for = {concept: metric.key for metric in metrics
+                  for concept in (metric.gaap if namespace == 'us-gaap' else metric.ifrs)}
     for inline in parsed.facts:
         attrs = inline['attrs']
         prefix, _, concept = (attrs.get('name') or '').partition(':')
@@ -227,14 +228,40 @@ def fact_payload(selected, doc, cik, metric, kind, slot):
     })
 
 
-def extract(issuer, filing, html, companyfacts, *, observed_at, companyfacts_sha256):
+def foreign_accounting_basis(parsed, cik):
+    """Require an explicit, unambiguous accounting-basis declaration for 20-F."""
+    basis_names = {
+        'U.S. GAAP': ('us-gaap', 'US_GAAP'),
+        'IFRS as issued by IASB': ('ifrs-full', 'IFRS_IASB'),
+    }
+    values = set()
+    for row in parsed.metadata:
+        attrs = row['attrs']
+        if attrs.get('name') != 'dei:AccountingStandardsUsed':
+            continue
+        if relevant_context(parsed.contexts.get(attrs.get('contextref'), {}), cik):
+            values.add(row['text'].strip())
+    if len(values) != 1 or next(iter(values)) not in basis_names:
+        raise EvidenceError('unverified_foreign_accounting_basis')
+    return basis_names[next(iter(values))]
+
+
+def extract_offline_20f(issuer, filing, html, companyfacts, *, observed_at, companyfacts_sha256):
+    """Parse an already obtained 20-F; never called by the public research route."""
+    if filing.get('form') != '20-F':
+        raise EvidenceError('unsupported_filing_form')
+    return extract(issuer, filing, html, companyfacts, observed_at=observed_at,
+                   companyfacts_sha256=companyfacts_sha256, _offline_foreign_20f=True)
+
+
+def extract(issuer, filing, html, companyfacts, *, observed_at, companyfacts_sha256, _offline_foreign_20f=False):
     """Select and independently match facts for a filing already discovered in SEC submissions."""
     cik = issuer['cik']
     if str(companyfacts.get('cik', '')).zfill(10) != cik:
         raise EvidenceError('companyfacts_subject_mismatch')
     accession, form = filing['accessionNumber'], filing['form']
     base_form = form.removesuffix('/A')
-    if base_form not in ('10-K', '10-Q') or not ACCESSION.fullmatch(accession):
+    if (base_form not in ('10-K', '10-Q') and not (_offline_foreign_20f and form == '20-F')) or not ACCESSION.fullmatch(accession):
         raise EvidenceError('unsupported_filing_form')
     url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/{filing['primaryDocument']}"
     evidence_url(url, cik, accession)
@@ -244,13 +271,14 @@ def extract(issuer, filing, html, companyfacts, *, observed_at, companyfacts_sha
     parsed = parse_document(html)
     sector = classify_issuer(issuer.get('sic'))
     metrics = GROUPS[sector]
-    # Foreign packages are discovered, but automatic IASB accounting basis
-    # verification is outside the accepted scope of this extractor.
-    namespace = 'us-gaap'
+    # The public path never opts into 20-F. Offline foreign parsing requires
+    # the report's explicit accounting basis, not a guess from ticker or tags.
+    namespace, accounting_standard = (foreign_accounting_basis(parsed, cik) if form == '20-F'
+                                      else ('us-gaap', 'US_GAAP'))
     doc = {'accession': accession, 'form': form, 'published_on': filing['filingDate'],
            'report_end': end.isoformat(), 'original_url': url, 'original_sha256': hashlib.sha256(html).hexdigest(),
            'companyfacts_sha256': companyfacts_sha256, 'scope': 'consolidated',
-           'accounting_standard': 'US_GAAP',
+           'accounting_standard': accounting_standard,
            'observed_at': observed_at, 'reviewed_on': observed_at[:10],
            'label': ('季报' if base_form == '10-Q' else '年报') + ' · ' + end.isoformat(),
            'is_amendment': form.endswith('/A'), 'verification_status': 'financials_verified'}

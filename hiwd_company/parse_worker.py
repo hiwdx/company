@@ -13,7 +13,7 @@ import sys
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hiwd_company.auto_facts import extract
+from hiwd_company.auto_facts import extract, extract_offline_20f
 from hiwd_company.domain import EvidenceError
 from hiwd_company.sec import MAX_BODY
 
@@ -23,9 +23,15 @@ MAX_META = 65536
 MAX_RESULT = 262144
 
 
-def parse_in_worker(issuer, filing, html, facts, *, observed_at, companyfacts_sha256):
+def parse_offline_20f_in_worker(issuer, filing, html, facts, *, observed_at, companyfacts_sha256):
+    """Parse supplied 20-F bytes offline through the bounded parser."""
+    return parse_in_worker(issuer, filing, html, facts, observed_at=observed_at,
+                           companyfacts_sha256=companyfacts_sha256, _offline_20f=True)
+
+
+def parse_in_worker(issuer, filing, html, facts, *, observed_at, companyfacts_sha256, _offline_20f=False):
     metadata = json.dumps({'issuer': issuer, 'filing': filing, 'observed_at': observed_at,
-                           'companyfacts_sha256': companyfacts_sha256}, ensure_ascii=False).encode()
+                           'companyfacts_sha256': companyfacts_sha256, 'offline_20f': _offline_20f}, ensure_ascii=False).encode()
     if len(metadata) > MAX_META or max(len(html), len(facts)) > MAX_BODY:
         raise EvidenceError('document_worker_input_limit')
     env = {'LANG': 'C.UTF-8'}
@@ -71,7 +77,8 @@ def worker():
             raise EvidenceError('document_worker_truncated_input')
         if hashlib.sha256(facts).hexdigest() != metadata['companyfacts_sha256']:
             raise EvidenceError('companyfacts_receipt_mismatch')
-        payload = extract(metadata['issuer'], metadata['filing'], html, json.loads(facts),
+        extractor = extract_offline_20f if metadata.get('offline_20f') is True else extract
+        payload = extractor(metadata['issuer'], metadata['filing'], html, json.loads(facts),
                           observed_at=metadata['observed_at'], companyfacts_sha256=metadata['companyfacts_sha256'])
         print(json.dumps({'ok': True, 'payload': payload}, ensure_ascii=False))
     except EvidenceError as exc:
