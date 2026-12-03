@@ -401,7 +401,9 @@ class Reader:
                                 'annual_found': sum(row['form'] in ('10-K', '20-F', '40-F') for row in history),
                                 'interim_found': sum(row['form'] == '10-Q' for row in history),
                                 'amendment_accessions': []}
-                payload.update(research_mode='continuous', research_reason=reason, coverage=coverage)
+                payload.update(research_mode='continuous', research_reason=reason)
+                if coverage:
+                    payload['coverage'] = coverage
             payload['reports'] = sorted(rows, key=lambda row: (row['form'] != '6-K', row['report_end'],
                                                                row['published_on']), reverse=True)
             return 200, payload
