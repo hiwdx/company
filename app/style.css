@@ -982,7 +982,8 @@ table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
 .opening .company-meta { margin-top:4px; }
 .report-line { display:flex; gap:12px; align-items:center; }
 .report-picker select, .research-action { min-height:44px; border-radius:10px; font-size:14px; font-weight:400; }
-#research-state { flex-basis:100%; margin:0; }
+#research-state, #coverage-state { flex-basis:100%; margin:0; }
+#coverage-state:empty { display:none; }
 .source-state { font-size:13px; white-space:normal; }
 @media(max-width:540px) {
   .report-line { flex-direction:column; align-items:stretch; gap:12px; }

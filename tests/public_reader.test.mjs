@@ -61,7 +61,7 @@ function reader() {
     el: (tag, className, value) => Object.assign(node(), {tag, className, textContent: value ?? ''}),
     published: true, cik, loadID: 1, navigationMode: false, model: null, lastAttempt: null,
     section: 'financials', sections: ['overview', 'financials', 'announcements', 'reporting'], currentIssuer: {cik},
-    continuousResearch: false, continuousReason: null,
+    continuousResearch: false, continuousReason: null, coverageInfo: null,
     currencyNames: {USD: '美元'}, factStatuses: {},
     sourceStatuses: {research_operator_stopped: '研究已暂停'},
     initial: link.searchParams,
@@ -326,4 +326,32 @@ test('opening an issuer moves focus away from the search field for single and mu
     assert.equal($('company-title').tabIndex, -1);
     assert.notEqual(focused, $('company-query'));
   }
+});
+
+test('coverage distinguishes incomplete history, unsupported forms and failed reads without posting', async () => {
+  const {calls, events, sandbox, $} = reader();
+  sandbox.continuousResearch = true;
+  sandbox.applyReportPlan({research_mode: 'continuous', research_reason: null,
+    coverage: {annual_found: 1, interim_found: 0, coverage_state: 'incomplete',
+      interim_classification: 'unsupported', amendment_accessions: ['revision'], financials_verified_count: 1,
+      document_only_count: 1, pending_count: 2, source_cutoff: '2026-11-27', stale: true},
+    reports: [{accession, sha256: version, form: '10-K', label: '2026', status: 'financials_verified'},
+      {accession: historical, form: '20-F', label: '2025', status: 'unsupported', original_url: original(historical)}]}, accession);
+  assert.match($('coverage-state').textContent, /目录尚未查全/);
+  assert.match($('coverage-state').textContent, /财务已核验 1 · 仅原文 1 · 待核验 2/);
+  assert.match($('coverage-state').textContent, /申报目录截至 2026-11-27 · 目录已过期/);
+  assert.match($('coverage-state').textContent, /暂不支持/);
+  assert.match($('coverage-state').textContent, /修订或冲突待审 1/);
+  assert.equal($('research-action').textContent, '继续发现历史报告');
+  $('report').value = historical;
+  await events['report:change']();
+  assert.equal($('research-action').hidden, true);
+  assert.equal($('error-title').textContent, '暂时无法读取这份财报');
+  assert.equal($('error-description').textContent, '当前目录或财报格式暂未支持。');
+  assert.deepEqual(calls, []);
+  sandbox.reportList[1].status = 'failed';
+  await events['report:change']();
+  assert.equal($('research-action').textContent, '核验所选报告');
+  assert.match($('error-description').textContent, /失败/);
+  assert.deepEqual(calls, []);
 });

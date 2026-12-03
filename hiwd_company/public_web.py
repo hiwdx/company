@@ -15,7 +15,7 @@ from urllib.parse import parse_qs
 from .catalog import CIK, ROOT, normalize, search
 from .domain import ACCESSION, SHA
 from .discovery import (MAX_CACHE_BYTES, MAX_LEDGER_DB_BYTES, MAX_REPORT_DB_BYTES, MAX_SOURCE_DB_BYTES,
-                        RESULT_TTL, Research, SourceUnavailable)
+                        RESULT_TTL, Research, SourceUnavailable, reconcile_coverage)
 from .maintenance import BudgetedSEC, Ledger, Paused, exclusive
 from .market_navigation import search_market
 from .offline_directory import FILENAME as DIRECTORY_SNAPSHOT, load as load_directory_snapshot
@@ -31,6 +31,14 @@ QUERY_KEYS = {'/api/search': {'q'}, '/api/navigation': {'issuer'}, '/api/reports
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 MAX_PUBLISHED_DB_BYTES = 64 * 1024 * 1024
+
+
+def needs_history_discovery(saved):
+    if not saved:
+        return False
+    plan = saved.get('acquisition_plan', {})
+    # Older cache records predate complete-history pagination; refresh them once.
+    return plan.get('coverage_state') in (None, 'incomplete')
 
 
 class PublicResearch(Research):
@@ -68,6 +76,16 @@ class PublicResearch(Research):
             return self.ledger.research_reason(cik)
         return None
 
+    def stored_reports(self, cik):
+        if not self.operation:
+            return super().stored_reports(cik)
+        dynamic = {row['document']['accession']: Store.report_record(row)
+                   for row in self.store.public_reports(cik)}
+        if self.seed_store is not None:
+            dynamic.update({row['accession']: row for row in self.seed_store.reports(cik)})
+        return sorted(dynamic.values(), key=lambda row: (row.get('report_end', ''), row.get('published_on', '')),
+                      reverse=True)
+
     def stored_report(self, cik, accession):
         if not self.operation:
             return super().stored_report(cik, accession)
@@ -81,7 +99,7 @@ class PublicResearch(Research):
         saved = saved if saved is not None else self.cache.report(cik) or {}
         targets = saved.get('acquisition_plan', {}).get('target_accessions', [])
         return [row for row in saved.get('history', []) if row['accession'] in targets
-                and row['form'] in ('10-K', '10-Q') and not row['is_amendment']]
+                and not row['is_amendment']]
 
     def status(self, cik, accession=None):
         if self.operation:
@@ -121,12 +139,22 @@ class PublicResearch(Research):
                 return {'status': 'blocked', 'reason': 'issuer_not_in_official_directory'}
             saved = None if window else self.cache.report(cik)
             if self.operation:
-                if accession and not any(row['accession'] == accession for row in self.history(cik, saved or {})):
-                    return {'status': 'blocked', 'reason': 'filing_outside_public_history'}
+                if accession:
+                    selected = next((row for row in self.history(cik, saved or {}) if row['accession'] == accession), None)
+                    if not selected:
+                        return {'status': 'blocked', 'reason': 'filing_outside_public_history'}
+                    if selected['form'] not in ('10-K', '10-Q'):
+                        return {'status': 'blocked', 'reason': 'unsupported_filing_form'}
+                    state = reconcile_coverage((saved or {}).get('acquisition_plan'), [selected],
+                                               self.stored_reports(cik), (saved or {}).get('report'))
+                    if state['target_statuses'].get(accession) == 'revision_pending':
+                        return {'status': 'blocked', 'reason': 'source_version_requires_review'}
                 latest = (saved or {}).get('latest_accession')
-                if not accession and latest and self.is_fresh(saved) and self.stored_report(cik, latest):
+                incomplete = needs_history_discovery(saved)
+                if not accession and latest and not incomplete and self.is_fresh(saved) and self.stored_report(cik, latest):
                     return {'status': 'already_verified', 'accession': latest, 'cik': cik}
-            if not window and saved and self.is_fresh(saved):
+            incomplete = needs_history_discovery(saved)
+            if not window and saved and self.is_fresh(saved) and (accession or not incomplete):
                 target = accession or saved.get('latest_accession')
                 report = saved.get('report', {})
                 if (report.get('requested_accession') == target
@@ -370,9 +398,30 @@ class Reader:
                 reason = self.research.availability(target_cik)
                 known = {row['accession'] for row in rows}
                 history = self.research.history(target_cik)
-                rows += [{**row, 'label': row['report_end'], 'status': 'discovered'}
+                saved = self.research.cache.report(target_cik) or {}
+                coverage = saved.get('acquisition_plan')
+                if coverage and 'coverage_state' not in coverage:
+                    coverage = {**coverage, 'coverage_state': 'incomplete',
+                                'annual_found': sum(row['form'] in ('10-K', '20-F', '40-F') for row in history),
+                                'interim_found': sum(row['form'] == '10-Q' for row in history),
+                                'amendment_accessions': []}
+                if coverage:
+                    coverage = reconcile_coverage(coverage, history, rows, saved.get('report'))
+                    coverage['source_cutoff'] = saved.get('source_cutoff')
+                    coverage['directory_date'] = saved.get('directory_date')
+                    try:
+                        observed = datetime.fromisoformat(saved['observed_at'])
+                        coverage['stale'] = self.research.clock() - observed >= RESULT_TTL or saved.get('status') == 'stale'
+                    except (KeyError, TypeError, ValueError):
+                        coverage['stale'] = True
+                states = (coverage or {}).get('target_statuses', {})
+                labels = {'pending': 'discovered', 'failed': 'failed', 'unsupported': 'unsupported',
+                          'revision_pending': 'revision_pending'}
+                rows += [{**row, 'label': row['report_end'], 'status': labels.get(states.get(row['accession']), 'discovered')}
                          for row in history if row['accession'] not in known]
                 payload.update(research_mode='continuous', research_reason=reason)
+                if coverage:
+                    payload['coverage'] = coverage
             payload['reports'] = sorted(rows, key=lambda row: (row['form'] != '6-K', row['report_end'],
                                                                row['published_on']), reverse=True)
             return 200, payload

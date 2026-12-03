@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from .catalog import CIK, normalize
 from .domain import EvidenceError
-from .filings import announcement_window, collect_window, periodic_filings
+from .filings import announcement_window, collect_window, inspect_manifest, iso, periodic_filings
 from .parse_worker import parse_in_worker
 from .sec import DIRECTORY_URL, SECClient, SourceResult
 from .store import Store, public_research_evidence
@@ -34,6 +34,62 @@ RESULT_TTL = timedelta(hours=6)
 DIRECTORY_TTL = timedelta(days=1)
 ORIGINAL_TTL = timedelta(days=7)
 ET = ZoneInfo('America/New_York')
+
+
+def history_targets_satisfied(rows, next_page_last, cutoff):
+    rows = [row for row in rows if iso(row['filingDate']) <= cutoff]
+    annual = sorted({row['reportDate'] for row in rows if row['form'] in ('10-K', '20-F', '40-F')}, reverse=True)
+    interim = sorted({row['reportDate'] for row in rows if row['form'] == '10-Q'}, reverse=True)
+    if len(annual) < ANNUAL_TARGET or len(interim) < INTERIM_TARGET:
+        return False
+    # A report ends on or before filing. Pages sharing a boundary date must
+    # still be examined; the 90-day announcement window must also be covered.
+    boundary = min(iso(annual[ANNUAL_TARGET - 1]), iso(interim[INTERIM_TARGET - 1]),
+                   cutoff - timedelta(days=89))
+    return next_page_last < boundary
+
+
+def reconcile_coverage(plan, history, readable, attempt=None):
+    """Derive each target's state from the currently readable approved versions."""
+    plan = dict(plan or {})
+    target = set(plan.get('target_accessions', []))
+    candidates = [row for row in history if row.get('accession') in target]
+    known = {row['accession']: row for row in readable}
+    attempt = attempt or {}
+    states = {}
+    for row in candidates:
+        acc, form = row['accession'], row['form']
+        exact = known.get(acc)
+        if exact and exact['status'] == 'financials_verified':
+            state = 'financials_verified'
+        elif exact and exact['status'] == 'document_verified':
+            state = 'document_verified'
+        elif exact:
+            state = 'needs_semantic_review'
+        elif any(other['accession'] != acc and other.get('report_end') == row['report_end']
+                 and other.get('form', '').removesuffix('/A') == form.removesuffix('/A')
+                 for other in readable):
+            state = 'revision_pending'
+        elif form not in ('10-K', '10-Q'):
+            state = 'unsupported'
+        elif attempt.get('requested_accession') == acc and attempt.get('reason') == 'source_version_requires_review':
+            state = 'revision_pending'
+        elif attempt.get('requested_accession') == acc and attempt.get('status') in (
+                'blocked', 'retryable_failure', 'rejected', 'storage_limit'):
+            state = 'failed'
+        else:
+            state = 'pending'
+        states[acc] = state
+    for state, key in (('financials_verified', 'verified_accessions'), ('document_verified', 'document_only_accessions'),
+                       ('pending', 'pending_accessions'), ('unsupported', 'unsupported_accessions'),
+                       ('failed', 'failed_accessions'), ('revision_pending', 'review_pending_accessions'),
+                       ('needs_semantic_review', 'semantic_review_accessions')):
+        plan[key] = [acc for acc, value in states.items() if value == state]
+    plan['financials_verified_count'] = len(plan['verified_accessions'])
+    plan['document_only_count'] = len(plan['document_only_accessions'])
+    plan['pending_count'] = len(plan['pending_accessions'])
+    plan['target_statuses'] = states
+    return plan
 
 
 class SourceUnavailable(ValueError):
@@ -150,6 +206,21 @@ class Cache:
                        (receipt['url'], receipt['observed_at'], body, encoded))
             db.execute('DELETE FROM source_failures WHERE url=?', (receipt['url'],))
         return True
+
+    def reject_cached_page(self, url, body_sha, reason):
+        """Quarantine only the exact invalid response; retain failure/backoff evidence."""
+        retry_at = (self.clock() + FAILURE_BACKOFF).isoformat()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT body FROM source_cache WHERE url=?', (url,)).fetchone()
+            if row and hashlib.sha256(row[0]).hexdigest() != body_sha:
+                return  # A newer response replaced this one; do not poison it.
+            if row:
+                db.execute('DELETE FROM source_cache WHERE url=?', (url,))
+            db.execute('''INSERT INTO source_failures VALUES (?,?,?)
+                          ON CONFLICT(url) DO UPDATE SET retry_at=excluded.retry_at, status=excluded.status
+                          WHERE excluded.retry_at > source_failures.retry_at''',
+                       (url, retry_at, 'invalid_history_page:' + reason[:100]))
 
     def failure(self, url):
         with closing(self.connect()) as db, db:
@@ -353,22 +424,38 @@ class Research:
         issuer = {**listed, 'name': index['name'], 'label': index['name'], 'sic': index.get('sic'),
                   'industry': index.get('sicDescription')}
         cutoff = observed_cutoff(index_receipt)
+        recent_rows, manifest = inspect_manifest(index, cik)
+        oldest = min([iso(row['filingDate']) for row in recent_rows] + [entry[0] for entry in manifest.values()])
         requested = 0
+        page_digests = {}
 
         def read_history(name):
             nonlocal requested
-            requested += 1
-            if requested > max_history_pages:
-                return None
+            url = f'{DATA}/submissions/{name}'
+            cached = self.cache.raw(url)
+            fresh = cached and self.clock() - datetime.fromisoformat(cached[1]['observed_at']) < ORIGINAL_TTL
+            if not fresh:
+                if requested >= max_history_pages:
+                    return None
+                requested += 1
             try:
-                return json.loads(self.source.fetch(f'{DATA}/submissions/{name}', ttl=ORIGINAL_TTL)[0])
+                body, receipt = self.source.fetch(url, ttl=ORIGINAL_TTL)
+                page_digests[name] = hashlib.sha256(body).hexdigest()
+                try:
+                    return json.loads(body)
+                except (ValueError, UnicodeDecodeError):
+                    return {}
             except SourceUnavailable:
                 if operating:
                     raise
                 return None
 
-        window = collect_window(index, cik, cutoff.isoformat(), (cutoff - timedelta(days=HISTORY_DAYS - 1)).isoformat(),
-                                read_history)
+        def reject_history(name, reason):
+            self.cache.reject_cached_page(f'{DATA}/submissions/{name}', page_digests[name], reason)
+
+        window = collect_window(index, cik, cutoff.isoformat(), oldest.isoformat(), read_history,
+                                enough=(lambda rows, last: history_targets_satisfied(rows, last, cutoff))
+                                if operating else None, reject_page=reject_history)
         if fail_on_incomplete_history and (window['missing_pages'] or window['rejected_pages']):
             raise EvidenceError('pilot_history_incomplete')
         historical, rows = periodic_filings(window, cik)
@@ -402,16 +489,30 @@ class Research:
         interim = [row for row in historical if row['form'].removesuffix('/A') == '10-Q'
                    and not row['is_amendment']]
         foreign_interim = [row for row in window['rows'] if row['form'].removesuffix('/A') == '6-K']
-        supported_annual = [row for row in annual if row['form'] == '10-K'] if operating else annual
-        target_rows = supported_annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
+        def distinct_periods(records):
+            seen, unique = set(), []
+            for row in records:
+                if row['report_end'] not in seen:
+                    seen.add(row['report_end'])
+                    unique.append(row)
+            return unique
+        annual, interim = distinct_periods(annual), distinct_periods(interim)
+        target_rows = annual[:ANNUAL_TARGET] + interim[:INTERIM_TARGET]
         plan_accessions = [row['accession'] for row in target_rows]
         acquisition_plan = {
-            'window_days': HISTORY_DAYS,
+            'window_days': None,
             'annual_target': ANNUAL_TARGET,
             'interim_target': INTERIM_TARGET,
             'target_accessions': plan_accessions,
+            'coverage_state': 'incomplete' if window['missing_pages'] else ('sufficient' if window['unsearched_pages'] else 'exhausted'),
+            'annual_found': min(len(annual), ANNUAL_TARGET),
+            'interim_found': min(len(interim), INTERIM_TARGET),
+            'interim_classification': ('unsupported' if foreign_interim and not interim else '10-Q'),
+            'unsupported_accessions': [row['accession'] for row in target_rows if row['form'] not in ('10-K', '10-Q')],
+            'amendment_accessions': [row['accession'] for row in historical if row['is_amendment']],
             'verified_accessions': [key for key in plan_accessions if key in verified_accessions],
-            'pending_accessions': [key for key in plan_accessions if key not in verified_accessions],
+            'pending_accessions': [row['accession'] for row in target_rows
+                                   if row['form'] in ('10-K', '10-Q') and row['accession'] not in verified_accessions],
             'foreign_20f_accessions': [row['accession'] for row in annual
                                        if row['form'].removesuffix('/A') == '20-F'],
             'foreign_6k_review_candidates': [row['accessionNumber'] for row in foreign_interim],
@@ -426,6 +527,9 @@ class Research:
         target = accession or result['latest_accession']
         checked_at = self.clock().isoformat()
         result['report'] = {'requested_accession': target, 'checked_at': checked_at, 'status': 'no_filing'}
+        if operating and not target and historical:
+            result['verification'] = 'unsupported_filing_form'
+            result['report']['status'] = 'unsupported'
         chosen = next((row for row in rows if row['accessionNumber'] == target), None)
         if accession and chosen is None:
             raise EvidenceError('filing_not_found_in_official_window')
@@ -443,6 +547,7 @@ class Research:
                 self.materialize(issuer, chosen, record, result, existing)
         durable = [r for r in self.stored_reports(cik) if r['status'] in ('financials_verified', 'document_verified')]
         result['fetched_accessions'] = [r['accession'] for r in durable]
+        result['acquisition_plan'] = reconcile_coverage(acquisition_plan, historical, self.stored_reports(cik), result['report'])
         result['report']['last_verified'] = next((item for item in durable if item['status'] == 'financials_verified'), None)
         try:
             self.cache.save_report(cik, result)
@@ -469,6 +574,11 @@ class Research:
                 attempt.update(status='verified' if stored['facts'] else 'document_only',
                                evidence=self.store.report_record(stored), reused=True)
                 return
+            conflict = next((item for item in existing if item['accession'] != record['accession']
+                             and item['report_end'] == record['report_end']
+                             and item['form'].removesuffix('/A') == record['form'].removesuffix('/A')), None)
+            if conflict:
+                raise EvidenceError('source_version_requires_review')
             facts, facts_receipt = self.source.fetch(f'{DATA}/api/xbrl/companyfacts/CIK{cik}.json')
             raw, original = self.source.fetch(url, 'html', ttl=ORIGINAL_TTL)
             result['receipts'].update(companyfacts=facts_receipt, original=original)
@@ -508,6 +618,7 @@ class Research:
             attempt.update(status='storage_limit', reason='research_storage_limit')
             result['diagnostic'] = 'research_storage_limit'
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            result['verification'] = 'revision_pending' if record['is_amendment'] else 'evidence_rejected'
-            attempt.update(status='revision_pending' if record['is_amendment'] else 'rejected', reason=str(exc))
+            review = record['is_amendment'] or str(exc) == 'source_version_requires_review'
+            result['verification'] = 'revision_pending' if review else 'evidence_rejected'
+            attempt.update(status='revision_pending' if review else 'rejected', reason=str(exc))
             result['diagnostic'] = str(exc)
