@@ -700,7 +700,7 @@ function renderRows(data, link) {
 function renderAnnouncements() {
   const current = researchInfo?.announcements;
   if (!current) return;
-  const day = /^\\d{4}-\\d{2}-\\d{2}$/;
+  const day = /^\d{4}-\d{2}-\d{2}$/;
   const startTime = day.test(current.start || '') ? Date.parse(current.start + 'T00:00:00Z') : NaN;
   const endTime = day.test(current.end || '') ? Date.parse(current.end + 'T00:00:00Z') : NaN;
   if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime - startTime !== 89 * 86400000) {
@@ -731,7 +731,7 @@ function renderAnnouncements() {
   for (const entry of current.entries) {
     try {
       if (!Array.isArray(entry.items) || !['8-K', '8-K/A', '6-K', '6-K/A'].includes(entry.form)
-          || !/^\\d{10}-\\d{2}-\\d{6}$/.test(entry.accession || '')
+          || !/^\d{10}-\d{2}-\d{6}$/.test(entry.accession || '')
           || !day.test(entry.published_on || '') || entry.published_on < current.start || entry.published_on > current.end
           || !!entry.is_amendment !== entry.form.endsWith('/A'))
         throw Error('invalid announcement');
