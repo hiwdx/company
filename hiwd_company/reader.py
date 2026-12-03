@@ -3,6 +3,7 @@ from .catalog import issuers
 from .domain import CURRENCIES, EvidenceError, display_amount, number, validate_claim, yoy
 from .auto_facts import GROUPS
 from .semantics import semantic_description
+from .composition import groups as composition_groups
 
 
 STATUS_LABELS = {
@@ -66,16 +67,14 @@ def read_model(dataset, divisor='100000000'):
         claims.append(validate_claim(claim, facts))
     components = [f for f in facts.values() if f['metric'] == 'segment_revenue']
     revenue = slots.get(('revenue', 'current'))
-    if components and (not revenue or any(f['period_start'] != revenue['period_start'] for f in components)
-                       or sum(number(f['value']) for f in components) != number(revenue['value'])):
-        raise EvidenceError('revenue_components_do_not_reconcile')
+    segment_groups = composition_groups(components, revenue, divisor)
     return {'brand': 'hiwd company', 'issuer': issuer, 'document': doc, 'currency': currency,
             'accounting_label': STANDARDS[doc['accounting_standard']],
             'dataset_kind': dataset['dataset_kind'], 'acquisition_mode': dataset['acquisition_mode'],
             'verification_status': doc.get('verification_status', 'financials_verified'),
             'rows': rows, 'claims': claims, 'unit': unit,
-            'segments': [{'name': fact['segment'], 'amount': display_amount(fact, divisor), 'fact': fact}
-                         for fact in components],
+            'segments': [item for group in segment_groups for item in group['items']],
+            'segment_groups': segment_groups,
             'narrative': [{**item, 'source_url': doc['original_url']} for item in dataset.get('narrative', [])
                           if item['kind'] == 'business'],
             'metric_outcomes': dataset.get('metric_outcomes', []),

@@ -568,12 +568,19 @@ function render(data) {
   $('management').replaceChildren(el('p', 'minor', '管理层归因待原文语义核验。'));
   const components = $('composition');
   components.replaceChildren();
-  for (const item of data.segments) {
-    const node = el('li');
-    node.append(el('span', '', item.name), el('strong', '', item.amount + ' ' + data.unit), link('原文', item.fact));
-    components.append(node);
+  const groups = data.segment_groups || [];
+  for (const group of groups) {
+    const heading = el('li', 'minor', group.dimension + ' · 与合并收入核对 · ');
+    heading.append(link('收入合计原文', group.total));
+    components.append(heading);
+    for (const item of group.items) {
+      const node = el('li');
+      node.append(el('span', '', item.name),
+        el('strong', '', item.amount + ' ' + data.unit + ' · ' + item.share + '%'), link('原文', item.fact));
+      components.append(node);
+    }
   }
-  if (!data.segments.length) components.append(el('li', 'minor', '该报告的收入构成尚未核验。'));
+  if (!groups.length) components.append(el('li', 'minor', '该报告的收入构成尚未核验。'));
 
   $('source-summary').replaceChildren(el('h3', '', '报告来源'),
     el('p', '', 'CIK ' + issuer.cik + ' · ' + data.accounting_label),

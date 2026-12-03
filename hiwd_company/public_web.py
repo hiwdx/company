@@ -428,6 +428,11 @@ class Reader:
         data = self.read_report(target_cik, accession, version)
         if data is None:
             return 404, {'status': 'not_found'}
+        # Dynamic reports have not passed the pinned manual dimension review.
+        # Keep the original object untouched so verified base facts remain reusable.
+        if data.get('schema_version') != 2:
+            data = {**data, 'narrative': [],
+                    'facts': [fact for fact in data['facts'] if fact['metric'] != 'segment_revenue']}
         return 200, read_model(data, '1000000' if unit == 'millions' else '100000000')
 
 
