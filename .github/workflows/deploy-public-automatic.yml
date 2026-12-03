@@ -1,0 +1,168 @@
+name: Public release (automatic)
+on:
+  workflow_run:
+    workflows: ["Company reader offline checks"]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: hiwd-company-public-alpha-deploy
+  cancel-in-progress: false
+jobs:
+  gate:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion == 'success' && vars.HIWD_AUTO_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      - name: Verify reviewed main merge and both CI runs
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ github.event.workflow_run.head_sha }}
+          OWNER_LOGIN: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" > /tmp/branch.json
+          jq -e --arg sha "$CANDIDATE" '.protected == true and .commit.sha == $sha' /tmp/branch.json >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/environments/public-auto" |
+            jq -e '.deployment_branch_policy.custom_branch_policies == true' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/environments/public-auto/deployment-branch-policies" |
+            jq -e '.total_count == 1 and .branch_policies[0].name == "main"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE/pulls" > /tmp/pulls.json
+          jq -e --arg sha "$CANDIDATE" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == "main" and .head.repo.fork == false)] | length == 1' /tmp/pulls.json >/dev/null
+          pr="$(jq -r --arg sha "$CANDIDATE" '.[] | select(.merge_commit_sha == $sha) | .number' /tmp/pulls.json)"
+          head="$(jq -r --arg sha "$CANDIDATE" '.[] | select(.merge_commit_sha == $sha) | .head.sha' /tmp/pulls.json)"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$pr/reviews?per_page=100" |
+            jq -e --arg owner "$OWNER_LOGIN" --arg head "$head" '[.[][] | select(.user.login == $owner and .commit_id == $head and .state == "COMMENTED" and (.body | startswith("PM最终复审通过")))] | length > 0' >/dev/null
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$pr/files?per_page=100" |
+            jq -e '[.[][] | .filename | select(test("^(app/|docs/)") | not)] | length == 0' >/dev/null
+          for workflow in probe-checks.yml apple-reader.yml; do
+            ok=0
+            for i in $(seq 1 60); do
+              if gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" -f head_sha="$CANDIDATE" -f branch=main -f event=push -F per_page=20 |
+                jq -e --arg sha "$CANDIDATE" 'any(.workflow_runs[]; .head_sha == $sha and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success")' >/dev/null; then ok=1; break; fi
+              sleep 10
+            done
+            test "$ok" = 1
+          done
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$CANDIDATE"
+          echo "sha=$CANDIDATE" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: gate
+    runs-on: ubuntu-latest
+    environment: public-auto
+    timeout-minutes: 20
+    env:
+      RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+      SEC_RESEARCH_MODE: continuous
+      APPROVED_RESEARCH_OPERATION: ${{ vars.HIWD_PUBLIC_SEC_RESEARCH_OPERATION }}
+    steps:
+      - name: Recheck main before using deployment credential
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$RELEASE_SHA"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - name: Verify the existing Tokyo Machine and volume
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_AUTO_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$FLY_API_TOKEN"
+          timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          python deployment/check_release_resources.py /tmp/company-machines.json --research-mode either
+          mode="$(jq -r '[.[] | select(.state != "destroyed")][0].config.env.HIWD_PUBLIC_RESEARCH_ENABLED // "0"' /tmp/company-machines.json)"
+          test "$mode" = 0 || test "$mode" = 1
+          if test "$mode" = 1; then
+            test "$(jq -r '[.[] | select(.state != "destroyed")][0].config.env.HIWD_PUBLIC_SEC_RESEARCH_MODE' /tmp/company-machines.json)" = continuous
+          fi
+          echo "PUBLIC_SEC_RESEARCH=$mode" >> "$GITHUB_ENV"
+      - name: Validate the approved SEC research scope
+        if: env.PUBLIC_SEC_RESEARCH == '1'
+        run: |
+          python - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+          from hiwd_company.public_window import PublicOperation, PublicWindow
+          sha = os.environ['RELEASE_SHA']
+          mode = os.environ['SEC_RESEARCH_MODE']
+          if mode == 'single':
+              encoded = os.environ['APPROVED_RESEARCH_WINDOW']
+              window = PublicWindow.parse(encoded, sha)
+              if window.seconds_left() <= 0:
+                  raise SystemExit('Approved public research window has expired')
+              print('RESEARCH_WINDOW_JSON=' + json.dumps(json.loads(encoded), separators=(',', ':')))
+              print('RESEARCH_CIK=' + window.cik)
+          elif mode == 'continuous':
+              encoded = os.environ['APPROVED_RESEARCH_OPERATION']
+              original = json.loads(encoded)
+              PublicOperation.parse(encoded, original['release_sha'])
+              if original['authorization_id'] != 'po-pr29-continuous-20261202':
+                  raise SystemExit('Unapproved ongoing research authorization')
+              original['release_sha'] = sha
+              print('RESEARCH_OPERATION_JSON=' + json.dumps(original, separators=(',', ':')))
+          else:
+              raise SystemExit('Invalid SEC research mode')
+          PY
+      - name: Publish the approved release to the existing Machine
+        id: publish
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_AUTO_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "attempted=true" >> "$GITHUB_OUTPUT"
+          timeout --kill-after=10s 10m flyctl deploy --app hiwd-company-alpha --config fly.release.toml --ha=false --local-only \
+            --env "HIWD_PUBLIC_RESEARCH_ENABLED=$PUBLIC_SEC_RESEARCH" \
+            --env "HIWD_RELEASE_SHA=$RELEASE_SHA" \
+            --env "HIWD_PUBLIC_SEC_RESEARCH_MODE=$SEC_RESEARCH_MODE" \
+            --env "HIWD_PUBLIC_SEC_RESEARCH_OPERATION=${RESEARCH_OPERATION_JSON:-}" \
+            --env "HIWD_PUBLIC_SEC_RESEARCH_WINDOW=${RESEARCH_WINDOW_JSON:-}"
+      - name: Restore the standard shared public addresses
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_AUTO_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
+          if ! jq -e 'any(.[]; .Type == "shared_v4")' /tmp/company-ips.json >/dev/null; then
+            timeout 30s flyctl ips allocate-v4 --app hiwd-company-alpha --shared --yes
+          fi
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
+          if ! jq -e 'any(.[]; .Type == "v6")' /tmp/company-ips.json >/dev/null; then
+            timeout 30s flyctl ips allocate-v6 --app hiwd-company-alpha
+          fi
+      - name: Verify the release and resource identity
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_AUTO_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          timeout 30s flyctl ips list --app hiwd-company-alpha --json > /tmp/company-ips.json
+          python deployment/check_release_resources.py /tmp/company-machines.json --published --research-mode "$PUBLIC_SEC_RESEARCH" --research-authorization "$SEC_RESEARCH_MODE"
+          # A failed prior release deliberately cordons the Machine. Restore proxy routing
+          # only after confirming this is still the approved Machine and configuration.
+          timeout 30s flyctl machine uncordon 891165dc674048 --app hiwd-company-alpha
+          timeout 30s flyctl machine list --app hiwd-company-alpha --json > /tmp/company-machines.json
+          python deployment/check_release_resources.py /tmp/company-machines.json --published --research-mode "$PUBLIC_SEC_RESEARCH" --research-authorization "$SEC_RESEARCH_MODE"
+          python deployment/verify_public_release.py /tmp/company-ips.json --timeout 300 --interval 10
+          expected=404
+          if test "$PUBLIC_SEC_RESEARCH" = 1; then expected=200; fi
+          actual="$(curl --silent --show-error --max-time 10 --output /dev/null --write-out '%{http_code}' \
+            "https://company.hiwd.com/api/research?cik=${RESEARCH_CIK:-0000796343}")"
+          test "$actual" = "$expected"
+      - name: Close Company if the release fails
+        if: always() && (failure() || cancelled()) && steps.publish.outputs.attempted == 'true'
+        timeout-minutes: 5
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PUBLIC_AUTO_DEPLOY_TOKEN }}
+        run: sh deployment/stop-fly-alpha.sh
