@@ -544,11 +544,17 @@ async function loadCachedAnnouncements(target, id) {
     const response = await request('/api/research', {cik: target});
     if (id !== loadID || target !== cik || navigationMode) return;
     const saved = response.cached || response;
-    if (saved?.issuer?.cik !== target || !saved?.announcements) {
+    if (saved?.issuer?.cik !== target || !Object.hasOwn(saved, 'announcements')) {
       researchInfo = null;
       renderReportReference(model);
       $('announcement-state').textContent = response.status === 'pending'
         ? '公告目录核验进行中；目前没有可用缓存。' : '暂无已缓存公告；以下为所选报告及附件。';
+      return;
+    }
+    if (!saved.announcements || typeof saved.announcements !== 'object' || Array.isArray(saved.announcements)) {
+      researchInfo = null;
+      renderReportReference(model);
+      $('announcement-state').textContent = '公告缓存格式无效；以下为所选报告及附件。';
       return;
     }
     researchInfo = {...saved, announcementRequestStatus: response.status,
@@ -715,7 +721,9 @@ function renderAnnouncements() {
   const day = /^\d{4}-\d{2}-\d{2}$/;
   const startTime = day.test(current.start || '') ? Date.parse(current.start + 'T00:00:00Z') : NaN;
   const endTime = day.test(current.end || '') ? Date.parse(current.end + 'T00:00:00Z') : NaN;
-  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime - startTime !== 89 * 86400000) {
+  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime - startTime !== 89 * 86400000
+      || new Date(startTime).toISOString().slice(0, 10) !== current.start
+      || new Date(endTime).toISOString().slice(0, 10) !== current.end) {
     renderReportReference(model);
     $('announcement-state').textContent = '公告缓存时间窗无效；以下为所选报告及附件。';
     return;

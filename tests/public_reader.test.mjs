@@ -525,3 +525,14 @@ test('partially invalid announcements retain valid entries with an explicit omis
   assert.equal($('filing-record').children[0].children[1].href, original(accession));
   assert.match($('filing-record').children[1].textContent, /已隐藏/);
 });
+
+test('malformed announcement objects recover the report instead of saying there is no cache', async () => {
+  for (const bad of [null, 'invalid', []]) {
+    const {sandbox, $} = reader();
+    sandbox.render(filing(accession, version, '111.11'));
+    sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcements: bad});
+    await sandbox.loadCachedAnnouncements(cik, 1);
+    assert.match($('announcement-state').textContent, /公告缓存格式无效/);
+    assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  }
+});
