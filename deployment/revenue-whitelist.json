@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "source_review": "docs/phase-1b-reconciliation.md",
+  "reports": [
+    {
+      "accession": "0000320193-26-000026",
+      "report_sha256": "b8f83a7754aaba352a228cc7468faa874f2424bb1d1c48e49ac1cc8cf747fedd",
+      "original_sha256": "e45f7066c377ccbc136b6d059b70bbbd4a739b0c0c41cdebc7ec3f3d822a6f8e",
+      "facts": [
+        {
+          "id": "segment_revenue-f-70",
+          "members": [
+            [
+              "srt:ProductOrServiceAxis",
+              "us-gaap:ProductMember"
+            ]
+          ]
+        },
+        {
+          "id": "segment_revenue-f-73",
+          "members": [
+            [
+              "srt:ProductOrServiceAxis",
+              "us-gaap:ServiceMember"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "accession": "0001193125-26-323660",
+      "report_sha256": "f662155308c1bd370d8b683a033212b38e0bfb965ec9a820393910d4e12bfc3c",
+      "original_sha256": "4ee2a53a287fe7b4a5d63761b506b90b136b7b163ba329b07164e110a9977ca5",
+      "facts": [
+        {
+          "id": "segment_revenue-F_ac0ce5dd-e6a4-4ea0-b444-c8be614d09dc",
+          "members": [
+            [
+              "us-gaap:StatementBusinessSegmentsAxis",
+              "msft:ProductivityAndBusinessProcessesMember"
+            ]
+          ]
+        },
+        {
+          "id": "segment_revenue-F_a06acec4-abed-4c4a-8bc2-57409c2d1093",
+          "members": [
+            [
+              "us-gaap:StatementBusinessSegmentsAxis",
+              "msft:IntelligentCloudMember"
+            ]
+          ]
+        },
+        {
+          "id": "segment_revenue-F_b172b8cc-466d-4448-803b-ec73bcc8673d",
+          "members": [
+            [
+              "us-gaap:StatementBusinessSegmentsAxis",
+              "msft:MorePersonalComputingMember"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "accession": "0001045810-26-000021",
+      "report_sha256": "503f86b9615796faa370de584369ea8aea5511708d095368b59b6e5c7a908486",
+      "original_sha256": "1c3ef66b6d09c6ed83a49d9447703c3954c195b754446856240978248e4928e5",
+      "facts": [
+        {
+          "id": "segment_revenue-f-1119",
+          "members": [
+            [
+              "srt:ConsolidationItemsAxis",
+              "us-gaap:OperatingSegmentsMember"
+            ],
+            [
+              "us-gaap:StatementBusinessSegmentsAxis",
+              "nvda:ComputeAndNetworkingSegmentMember"
+            ]
+          ]
+        },
+        {
+          "id": "segment_revenue-f-1120",
+          "members": [
+            [
+              "srt:ConsolidationItemsAxis",
+              "us-gaap:OperatingSegmentsMember"
+            ],
+            [
+              "us-gaap:StatementBusinessSegmentsAxis",
+              "nvda:GraphicsSegmentMember"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "accession": "0001628280-26-025362",
+      "report_sha256": "0a530f785c61562c45b25af8ffb600ca20270afea781899032d607dec1a777d3",
+      "original_sha256": "450e53a43fd8e97e638044f54cc29d4bbe034ec08040d52a938eb9fed524fb37",
+      "facts": [
+        {
+          "id": "segment_revenue-f-2471",
+          "members": [
+            [
+              "ifrs-full:ProductsAndServicesAxis",
+              "tsm:WaferMember"
+            ]
+          ]
+        },
+        {
+          "id": "segment_revenue-f-2474",
+          "members": [
+            [
+              "ifrs-full:ProductsAndServicesAxis",
+              "tsm:OtherProductsMember"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

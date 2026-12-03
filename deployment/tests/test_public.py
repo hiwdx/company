@@ -45,7 +45,9 @@ class PublicReaderTests(unittest.TestCase):
         decoded = json.loads(data)
         self.assertTrue(decoded['rows'])
         self.assertEqual(decoded['narrative'], [])
-        self.assertEqual(decoded['segments'], [])
+        self.assertEqual(len(decoded['segment_groups']), 1)
+        self.assertEqual(len(decoded['segments']), 2)
+        self.assertTrue(all(item['fact']['anchor'] for item in decoded['segments']))
         self.assertIn('public', headers['Cache-Control'])
         _, _, data = self.request('/api/search', query={'q': 'missing-sample'})
         self.assertEqual(json.loads(data)['candidates'], [])
@@ -146,6 +148,7 @@ class PublicReaderTests(unittest.TestCase):
     def test_changed_report_file_fails_publication(self):
         from hiwd_company.catalog import ROOT
         (self.root / 'deployment').mkdir()
+        shutil.copy(ROOT / 'deployment/revenue-whitelist.json', self.root / 'deployment/revenue-whitelist.json')
         manifest = json.loads((ROOT / 'deployment/publication.json').read_bytes())
         entry = manifest['reports'][0]
         (self.root / 'deployment/publication.json').write_text(json.dumps({**manifest, 'reports': [entry]}))
@@ -159,6 +162,7 @@ class PublicReaderTests(unittest.TestCase):
         shutil.copytree(ROOT / 'data/reports', self.root / 'data/reports')
         shutil.copytree(ROOT / 'docs/evidence', self.root / 'docs/evidence')
         (self.root / 'deployment').mkdir()
+        shutil.copy(ROOT / 'deployment/revenue-whitelist.json', self.root / 'deployment/revenue-whitelist.json')
         manifest = json.loads((ROOT / 'deployment/publication.json').read_bytes())
         (self.root / 'deployment/publication.json').write_text(json.dumps(manifest))
         entry = next(row for row in manifest['reports'] if row['accession'] == '0000796343-26-000156')

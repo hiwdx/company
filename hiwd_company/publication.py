@@ -18,10 +18,44 @@ SSE_HOME = 'https://www.sse.com.cn/'
 SSE_RIGHTS = 'sse_text_link_homepage'
 
 
+def approved_revenue_facts(data, entry, whitelist):
+    """Allow only reviewed facts bound to this exact report and dimension."""
+    if entry.get('publication_basis', 'reviewed_snapshot') != 'reviewed_snapshot':
+        return []
+    matches = [row for row in whitelist.get('reports', [])
+               if row.get('accession') == data['document']['accession']]
+    if len(matches) != 1:
+        return []
+    approved = matches[0]
+    if (whitelist.get('schema') != 1 or approved.get('report_sha256') != entry.get('sha256')
+            or approved.get('original_sha256') != data['document']['original_sha256']):
+        return []
+    allowed = approved.get('facts')
+    if not isinstance(allowed, list) or not allowed:
+        return []
+    by_id = {fact['id']: fact for fact in data['facts']}
+    if len({row.get('id') for row in allowed if isinstance(row, dict)}) != len(allowed):
+        return []
+    result = []
+    for row in allowed:
+        if not isinstance(row, dict):
+            return []
+        fact = by_id.get(row.get('id'))
+        if (not fact or fact.get('metric') != 'segment_revenue'
+                or fact.get('status') != 'verified'
+                or fact.get('verification') != 'ixbrl_and_reviewed_statement_checkpoint'
+                or fact.get('members') != row.get('members')
+                or not fact.get('members')):
+            return []
+        result.append(fact)
+    return result
+
+
 def build(root=ROOT):
     manifest = json.loads((root / 'deployment/publication.json').read_bytes())
     if manifest['schema'] != 1:
         raise ValueError('unsupported publication manifest')
+    whitelist = json.loads((root / 'deployment/revenue-whitelist.json').read_bytes())
     reports = []
     seen = set()
     for entry in manifest['reports']:
@@ -98,10 +132,11 @@ def build(root=ROOT):
             approved = False
         if not approved:
             raise ValueError('publication_basis_not_approved_for_evidence')
-        # Country-agnostic public view publishes verified numerical facts and
-        # original links. Local annotations, narrative and segments stay local.
+        # All narrative remains private. A pinned report, original hash,
+        # fact ID and exact dimension must all match the approved allowlist.
+        approved_segments = approved_revenue_facts(data, entry, whitelist)
         data['narrative'] = []
-        data['facts'] = [fact for fact in data['facts'] if fact['metric'] != 'segment_revenue']
+        data['facts'] = [fact for fact in data['facts'] if fact['metric'] != 'segment_revenue'] + approved_segments
         validate_dataset(data)
         reports.append(data)
         seen.add(key)

@@ -49,7 +49,8 @@ def validate_dataset(data):
         if automatic and fact.get('verification') != 'automatic_ixbrl_companyfacts_match':
             raise EvidenceError('unverified_automatic_fact')
         slot = fact.get('slot', 'current' if fact['period_end'] == doc['report_end'] else 'prior')
-        key = (fact.get('segment', fact['metric']), slot)
+        dimension = json.dumps(fact.get('members'), sort_keys=True, ensure_ascii=True) if fact['metric'] == 'segment_revenue' else ''
+        key = (fact.get('segment', fact['metric']), slot, dimension)
         if (fact['id'] in ids or key in slots or slot not in ('current', 'prior')
                 or (slot == 'current') != (fact['period_end'] == doc['report_end'])):
             raise EvidenceError('duplicate_or_mislabeled_fact')
@@ -326,7 +327,9 @@ class Store:
     @staticmethod
     def impact(before, after):
         def keyed(data):
-            return {(f.get('segment', f['metric']) + ':' + f.get('slot', 'current' if f['period_end'] == data['document']['report_end'] else 'prior')): f
+            return {(f.get('segment', f['metric']) + ':' + f.get('slot', 'current' if f['period_end'] == data['document']['report_end'] else 'prior')
+                     + (':' + json.dumps(f.get('members'), sort_keys=True, ensure_ascii=True)
+                        if f['metric'] == 'segment_revenue' else '')): f
                     for f in data['facts']}
         old, new = keyed(before) if before else {}, keyed(after)
         fields = ('value', 'concept', 'period_start', 'period_end', 'unit', 'scale', 'currency', 'scope', 'semantic')
