@@ -992,7 +992,9 @@ table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
   .source-state { margin-top:0; }
 }
 
-.history-section { margin-top:32px; padding-top:24px; border-top:1px solid var(--line); }
+.announcement-filter { display:flex; align-items:center; gap:12px; margin:0 0 24px; color:var(--secondary); font-size:14px; }
+.announcement-filter select { min-height:40px; max-width:100%; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); }
+
 .history-section > p { margin-top:12px; }
 .history-series { margin-top:24px; }
 .history-series h4 { margin:0; font-size:16px; font-weight:600; }
