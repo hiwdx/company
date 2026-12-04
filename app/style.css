@@ -991,3 +991,6 @@ table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
   .research-action { align-self:flex-start; }
   .source-state { margin-top:0; }
 }
+
+.announcement-filter { display:flex; align-items:center; gap:12px; margin:0 0 24px; color:var(--secondary); font-size:14px; }
+.announcement-filter select { min-height:40px; max-width:100%; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); }

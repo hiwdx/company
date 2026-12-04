@@ -570,6 +570,7 @@ async function loadCachedAnnouncements(target, id) {
 
 function renderReportReference(data) {
   const disclosures = $('filing-record');
+  $('announcement-filter-wrap').hidden = true;
   disclosures.replaceChildren();
   if (!data?.document || !data?.issuer) return;
   const doc = data.document;
@@ -741,6 +742,7 @@ function renderAnnouncements() {
     freshness + activity + '。事项名称来自 SEC 目录，正文请查看原文。';
   const list = $('filing-record');
   list.replaceChildren();
+  $('announcement-filter-wrap').hidden = true;
   if (!Array.isArray(current.entries)) {
     renderReportReference(model);
     $('announcement-state').textContent = '公告缓存格式无效；以下为所选报告及附件。';
@@ -752,13 +754,19 @@ function renderAnnouncements() {
     return;
   }
   let omitted = 0;
+  const valid = [];
   for (const entry of current.entries) {
     try {
-      if (!Array.isArray(entry.items) || !['8-K', '8-K/A', '6-K', '6-K/A'].includes(entry.form)
+      if (!Array.isArray(entry.items) || !entry.items.every(item => item && typeof item === 'object'
+            && typeof item.code === 'string' && typeof item.label === 'string')
+          || !['8-K', '8-K/A', '6-K', '6-K/A'].includes(entry.form)
           || !/^\d{10}-\d{2}-\d{6}$/.test(entry.accession || '')
           || !day.test(entry.published_on || '') || entry.published_on < current.start || entry.published_on > current.end
           || !!entry.is_amendment !== entry.form.endsWith('/A'))
         throw Error('invalid announcement');
+      const date = Date.parse(entry.published_on + 'T00:00:00Z');
+      if (!Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== entry.published_on)
+        throw Error('invalid announcement date');
       const source = sourceLink('查看 SEC 原文', entry, cik, entry.accession);
       const card = el('article', 'filing'), copy = el('div');
       const codes = entry.items.filter(item => item.code !== '9.01');
@@ -768,7 +776,7 @@ function renderAnnouncements() {
         el('p', 'filing-meta', entry.form + ' · ' + entry.published_on),
         el('p', '', codeText ? 'SEC 事项分类：' + codeText : entry.summary));
       card.append(copy, source);
-      list.append(card);
+      valid.push({entry, card});
     } catch (_) {
       omitted++;
     }
@@ -778,6 +786,13 @@ function renderAnnouncements() {
     $('announcement-state').textContent = '全部公告来源校验失败；以下为所选报告及附件。';
     return;
   }
+  $('announcement-filter-wrap').hidden = false;
+  const selection = $('announcement-filter').value;
+  const filtered = valid.filter(({entry}) => selection === 'amendments' ? entry.is_amendment :
+    selection === 'originals' ? !entry.is_amendment : true);
+  filtered.sort((a, b) => b.entry.published_on.localeCompare(a.entry.published_on));
+  if (!filtered.length) list.append(el('p', 'minor', '当前筛选条件下没有已缓存公告。'));
+  for (const {card} of filtered) list.append(card);
   if (omitted) {
     $('announcement-state').textContent += ' 部分公告来源未通过校验，已隐藏。';
     list.append(el('p', 'minor', '部分公告来源未通过校验，已隐藏。'));
@@ -814,6 +829,7 @@ async function readSelected() {
     if (id === loadID) $('loading').hidden = true;
   }
 }
+$('announcement-filter').addEventListener('change', renderAnnouncements);
 $('report').addEventListener('change', readSelected);
 $('unit').addEventListener('change', readSelected);
 $('retry').addEventListener('click', () => {
