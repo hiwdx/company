@@ -616,3 +616,26 @@ test('malformed announcement items are isolated across filtering with no extra r
   assert.equal($('filing-record').children[0].children[1].href, original(accession));
   assert.equal($('filing-record').children[1].children[0].href, original(accession));
 });
+
+test('history renders version-specific evidence and clears when another report has no history', () => {
+  const {sandbox, $, calls} = reader();
+  const data = filing(accession, version, '111.11');
+  const first = {accession: historical, period_start: '2024-04-01', period_end: '2025-03-31',
+    value: '22.22', fact: {source_url: original(historical), anchor: 'old-revenue'}};
+  const second = {accession, period_start: '2025-04-01', period_end: '2026-03-31',
+    value: '111.11', fact: {source_url: original(accession), anchor: 'new-revenue'}};
+  data.history_comparison = {series: [{label: '收入', sparkline: '▁█',
+    excluded_conflict_periods: 0, points: [first, second]}]};
+  sandbox.render(data);
+  assert.equal($('history-section').hidden, false);
+  const block = $('history-series').children[0];
+  assert.equal(block.children[0].textContent, '收入');
+  assert.match(block.children[1].textContent, /▁█/);
+  const rows = block.children[2].children[0].children;
+  assert.equal(rows[0].children[3].children[0].href, original(historical) + '#old-revenue');
+  assert.equal(rows[1].children[3].children[0].href, original(accession) + '#new-revenue');
+  sandbox.render(filing(historical, historicalVersion, '22.22'));
+  assert.equal($('history-section').hidden, true);
+  assert.equal($('history-series').children.length, 0);
+  assert.deepEqual(calls, []);
+});

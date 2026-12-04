@@ -146,6 +146,8 @@ async function request(path, params, body = null) {
 
 function beginLoad(accession, version) {
   model = null;
+  $('history-section').hidden = true;
+  $('history-series').replaceChildren();
   lastAttempt = null;
   $('error').hidden = true;
   $('error-source').replaceChildren();
@@ -593,6 +595,35 @@ function appendNarrative(target, kind, label, evidence, link) {
   else target.replaceChildren(el('p', 'minor', '该报告的相关内容尚未核验。'));
 }
 
+function renderHistory(data) {
+  const section = $('history-section'), container = $('history-series');
+  container.replaceChildren();
+  const series = data.history_comparison?.series || [];
+  section.hidden = !series.length;
+  for (const item of series) {
+    const block = el('div', 'history-series');
+    block.append(el('h4', '', item.label));
+    if (item.sparkline) block.append(el('p', 'history-spark', '趋势（由早到晚）：' + item.sparkline));
+    else block.append(el('p', 'minor', '部分期间缺失或冲突，暂不绘制连续趋势。'));
+    const table = el('table', 'history-table');
+    const body = el('tbody');
+    for (const point of item.points) {
+      const row = el('tr');
+      row.append(el('th', '', point.period_end), el('td', '', point.value + ' ' + data.unit),
+        el('td', '', point.period_start ? point.period_start + ' 至 ' + point.period_end : '期末余额'));
+      const source = el('td');
+      source.append(sourceLink('原文', point.fact, data.issuer.cik, point.accession));
+      row.append(source);
+      body.append(row);
+    }
+    table.append(body);
+    block.append(table);
+    if (item.excluded_conflict_periods)
+      block.append(el('p', 'minor', '存在数值冲突或版本不唯一的期间，已排除 ' + item.excluded_conflict_periods + ' 期。'));
+    container.append(block);
+  }
+}
+
 function render(data) {
   if (!['real_official_reviewed_snapshot', 'real_official_auto_verified'].includes(data.dataset_kind))
     throw Error('evidence_validation_failed');
@@ -657,6 +688,7 @@ function render(data) {
     void loadCachedAnnouncements(cik, loadID);
   $('media-state').textContent = data.sections.reporting.label;
   renderRows(data, link);
+  renderHistory(data);
   $('report').value = doc.accession;
   updateResearchAction();
   model = data;
