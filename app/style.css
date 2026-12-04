@@ -991,3 +991,12 @@ table, .fact-value, .source-hash { font-variant-numeric:tabular-nums; }
   .research-action { align-self:flex-start; }
   .source-state { margin-top:0; }
 }
+
+.history-section { margin-top:32px; padding-top:24px; border-top:1px solid var(--line); }
+.history-section > p { margin-top:12px; }
+.history-series { margin-top:24px; }
+.history-series h4 { margin:0; font-size:16px; font-weight:600; }
+.history-spark { margin:8px 0 12px; color:var(--secondary); letter-spacing:.12em; }
+.history-table { width:100%; border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }
+.history-table th,.history-table td { text-align:left; padding:8px 12px 8px 0; border-bottom:1px solid var(--line); }
+@media (max-width:600px) { .history-series { overflow-x:auto; } .history-table { min-width:500px; } }

@@ -22,6 +22,7 @@ from .offline_directory import FILENAME as DIRECTORY_SNAPSHOT, load as load_dire
 from .public_research_worker import run_public_task
 from .public_window import PUBLIC_TASK_SECONDS, PublicOperation, PublicWindow
 from .reader import read_model
+from .history import history_comparison
 from .sec_storage import LOCK_NAME, shared_budget
 from .server import ASSETS
 from .store import Store, validate_dataset
@@ -450,7 +451,11 @@ class Reader:
         if data.get('schema_version') != 2:
             data = {**data, 'narrative': [],
                     'facts': [fact for fact in data['facts'] if fact['metric'] != 'segment_revenue']}
-        return 200, read_model(data, '1000000' if unit == 'millions' else '100000000')
+        divisor = '1000000' if unit == 'millions' else '100000000'
+        result = read_model(data, divisor)
+        # Only the same approved sources used by report reading; this never starts research.
+        result['history_comparison'] = history_comparison(data, self.readable_reports(target_cik).values(), divisor)
+        return 200, result
 
 
 def response(start, status, body, mime='application/json', cache=False, head=False):
