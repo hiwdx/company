@@ -581,3 +581,38 @@ test('filter never conceals invalid sources and disappears when cached data is a
   assert.equal($('announcement-filter-wrap').hidden, true);
   assert.equal($('filing-record').children[0].children[1].href, original(accession));
 });
+
+
+test('malformed announcement items are isolated across filtering with no extra requests', async () => {
+  const {sandbox, $, calls, events} = reader();
+  const valid = {accession, form: '8-K', published_on: '2026-03-01', original_url: original(accession),
+    is_amendment: false, items: [{code: '2.02', label: '经营结果及财务状况'}]};
+  const bad = {...valid, accession: historical, original_url: original(historical),
+    form: '8-K/A', is_amendment: true, items: [null]};
+  sandbox.request = async (path, params) => {
+    calls.push([path, {...params}]);
+    return {status: 'complete', issuer: {cik}, announcements: {
+      start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: [valid, bad]}};
+  };
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  assert.match($('announcement-state').textContent, /部分公告来源未通过校验/);
+  $('announcement-filter').value = 'amendments';
+  events['announcement-filter:change']();
+  assert.match($('announcement-state').textContent, /部分公告来源未通过校验/);
+  assert.match($('filing-record').children[0].textContent, /没有已缓存公告/);
+  $('announcement-filter').value = 'originals';
+  events['announcement-filter:change']();
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  assert.match($('announcement-state').textContent, /部分公告来源未通过校验/);
+  assert.deepEqual(calls.map(call => call[0]), ['/api/research']);
+  sandbox.model = filing(accession, version, '111.11');
+  sandbox.model.document.attachments = [{label: '财报附件', url: original(accession)}];
+  sandbox.request = async () => ({status: 'complete', issuer: {cik}, announcements: {
+    start: '2026-01-01', end: '2026-03-31', state: 'observed', entries: [bad]}});
+  await sandbox.loadCachedAnnouncements(cik, 1);
+  assert.match($('announcement-state').textContent, /全部公告来源校验失败/);
+  assert.equal($('filing-record').children.length, 2);
+  assert.equal($('filing-record').children[0].children[1].href, original(accession));
+  assert.equal($('filing-record').children[1].children[0].href, original(accession));
+});

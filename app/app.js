@@ -757,7 +757,9 @@ function renderAnnouncements() {
   const valid = [];
   for (const entry of current.entries) {
     try {
-      if (!Array.isArray(entry.items) || !['8-K', '8-K/A', '6-K', '6-K/A'].includes(entry.form)
+      if (!Array.isArray(entry.items) || !entry.items.every(item => item && typeof item === 'object'
+            && typeof item.code === 'string' && typeof item.label === 'string')
+          || !['8-K', '8-K/A', '6-K', '6-K/A'].includes(entry.form)
           || !/^\d{10}-\d{2}-\d{6}$/.test(entry.accession || '')
           || !day.test(entry.published_on || '') || entry.published_on < current.start || entry.published_on > current.end
           || !!entry.is_amendment !== entry.form.endsWith('/A'))
@@ -766,7 +768,15 @@ function renderAnnouncements() {
       if (!Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== entry.published_on)
         throw Error('invalid announcement date');
       const source = sourceLink('查看 SEC 原文', entry, cik, entry.accession);
-      valid.push({entry, source});
+      const card = el('article', 'filing'), copy = el('div');
+      const codes = entry.items.filter(item => item.code !== '9.01');
+      const title = codes[0]?.label || (entry.form.startsWith('6-K') ? '外国私人发行人报告' : '当前报告');
+      const codeText = entry.items.map(item => item.code + ' ' + item.label).join(' · ');
+      copy.append(el('h3', '', title + (entry.is_amendment ? ' · 修订' : '')),
+        el('p', 'filing-meta', entry.form + ' · ' + entry.published_on),
+        el('p', '', codeText ? 'SEC 事项分类：' + codeText : entry.summary));
+      card.append(copy, source);
+      valid.push({entry, card});
     } catch (_) {
       omitted++;
     }
@@ -782,17 +792,7 @@ function renderAnnouncements() {
     selection === 'originals' ? !entry.is_amendment : true);
   filtered.sort((a, b) => b.entry.published_on.localeCompare(a.entry.published_on));
   if (!filtered.length) list.append(el('p', 'minor', '当前筛选条件下没有已缓存公告。'));
-  for (const {entry, source} of filtered) {
-      const card = el('article', 'filing'), copy = el('div');
-      const codes = entry.items.filter(item => item.code !== '9.01');
-      const title = codes[0]?.label || (entry.form.startsWith('6-K') ? '外国私人发行人报告' : '当前报告');
-      const codeText = entry.items.map(item => item.code + ' ' + item.label).join(' · ');
-      copy.append(el('h3', '', title + (entry.is_amendment ? ' · 修订' : '')),
-        el('p', 'filing-meta', entry.form + ' · ' + entry.published_on),
-        el('p', '', codeText ? 'SEC 事项分类：' + codeText : entry.summary));
-      card.append(copy, source);
-      list.append(card);
-  }
+  for (const {card} of filtered) list.append(card);
   if (omitted) {
     $('announcement-state').textContent += ' 部分公告来源未通过校验，已隐藏。';
     list.append(el('p', 'minor', '部分公告来源未通过校验，已隐藏。'));
